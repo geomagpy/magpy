@@ -520,7 +520,12 @@ header information, PYSTR is a also a comma separated ascii file including basic
 The PYBIN format is a efficient binary packed data structure containing minimal meta information, which is used as
 buffer files by [MARTAS] - real time data acquisition routine.
 
-#### 3.3.2 The INTERMAGNET archive format (IAF)
+#### 3.3.2 The IAGA 2002 ascii format (IAGA)
+
+IAGA-2002 is one of the most widely used ASCII formats within the geomagnetic community. A [IAGA 2002](https://tech-man.intermagnet.org/stable/appendices/dataformats.html#iaga2002-intermagnet-exchange-format-spreadsheet-compatible) file consists of a header block, a comment block starting with hash symbols and a datablock. The file typically contains seven columns of which the last four contain vectorial data and a reference/quality column cotaining either F or G. MagPy will read the vectorial information and interpret it according to its column labels. If the last column contains a measure of G, which corresponds to delta F (dF) according to $G = F_{vector} and F_{scalar}$, then MagPy will read this column and automatically calculate $F_{scalar}$. 
+If you write an IAGA-2002 file then it will always export G (df) if this column is available in the data set. If you want to export F_{scalar} instead you need to drop the G column first.
+
+#### 3.3.3 The INTERMAGNET archive format (IAF)
 
 When reading IAF data the additional *resolution* option is available. *resolution* can have the following values, of 
 which 'minute' is the default option: 'day','hour','minute','k'.
@@ -542,7 +547,7 @@ Additionally a README.IMO file will be created and filled with existing meta inf
 1-minute data is written, then also a DKA file will be created containing K values separately. Please check the
 [INTERMAGNET] format specifications for further details on DKA, README and IAF formats.
 
-#### 3.3.3 The INTERMAGNET CDF format (IMAGCDF)
+#### 3.3.4 The INTERMAGNET CDF format (IMAGCDF)
 
 The IMAGCDF format has been developed for archiving specifically one-second definitive geomagnetic data products. It
 can contain several data sets from different instruments, eventually associated to different time columns. 
@@ -590,7 +595,7 @@ By default CDF files are compressed. If you do not want that then set option *sk
         data.write('/path/to/export/', format_type='IMAGCDF', skipcompression=True)
 
 
-#### 3.3.4 Baseline information in IBFV files (BLV)
+#### 3.3.5 Baseline information in IBFV files (BLV)
 
 Baseline data can be read as as any other data set in MagPy. Supported versions of IBFV are versions 1.2 and 2.0 and 
 both are automatically recognized. When just loading the blv file without any additional options. Then the basevalue 
@@ -631,7 +636,7 @@ These options are *absinfo*, which refers to adopted baselines, *year*, *meanh*,
 values as obtained from one-minute data, *diff*, which is a dailymean data set obtained from one-minute data and 
 containing G values as well as *deltaF*. See section 7.6 for further details.
 
-#### 3.3.5 The IMF format
+#### 3.3.6 The IMF format
 
     version = kwargs.get('version')
     gin = kwargs.get('gin')
@@ -645,7 +650,7 @@ IMF file contains an abbreviation of the geomagnetic information node GIN which 
         data.write('/path/to/export/IMF/', format_type='IMF', gin="GOL")
 
 
-#### 3.3.6 Yearly mean files (IYFV)
+#### 3.3.7 Yearly mean files (IYFV)
 
 For IYFV read and write methods are not complimentary as read is used to open full yearmean files whereas write is 
 applied on datastreams covering single year to create single input lines form IYFV files.
@@ -677,7 +682,7 @@ into either an existing or new yearmean file.
         data = read('/path/to/IAFminute/*.bin')
         data.write('/path/to/export/IYFV/yearmean.xxx', format_type='IYFV', kind='A')
 
-#### 3.3.7 Writing Latex tables (LATEX)
+#### 3.3.8 Writing Latex tables (LATEX)
 
 The LaTeX library only supports a write method to create LaTeX tables based on the style deluxetable 
 (add \usepackage{deluxetable} within the LaTeX documents header). The LATEX table format makes use of the "Table.py"
@@ -699,7 +704,7 @@ Beside **TEXcaption** and **TEXlabel** the following other header fields could b
 - **TEXtablenum**
 - **TEXfontsize**
 
-#### 3.3.8 T-Soft format files (TSF)
+#### 3.3.9 T-Soft format files (TSF)
 
 When reading tsf files, mainly used in gravity studies, you can use the *channels* option to select the specific data
 channels using a comma separated list. Because of the internal key/column structure a maximum of 15 channels can be
@@ -707,7 +712,7 @@ loaded into one data structure.
 
         data = read("file.tsf", channels='A,B,C')
 
-#### 3.3.9 Reading data from the INTERMAGNET Webservice
+#### 3.3.10 Reading data from the INTERMAGNET Webservice
 
 Besides reading from data files, MagPy supports a direct data access from various webservices for electronic realtime
 data access. All these webservices make use of lightly (sometimes not only slightly) different parameters for data 
@@ -731,14 +736,14 @@ Geological Survey (BGS). Below you will find a  typical example of an access usi
 > An important note for all remote data sources: Data access and usage is subjected to the terms and conditions of the 
 individual data provider. Please make sure to read them before accessing any of these products.
 
-#### 3.3.10 Reading DST data
+#### 3.3.11 Reading DST data
 
 Disturbed storm time indices are provided by [Kyoto](https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/index.html) in a 
 world data center (WDC) related format. This data can be accessed as follows.
 
         data = read("https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/202411/dst2411.for.request")
 
-#### 3.3.11 The Conrad Observatory webservice
+#### 3.3.12 The Conrad Observatory webservice
 
 The [Conrad Observatory](https://cobs.geosphere.at) provides an easy-to-use webservice using standardized options, which
 are (with one exception) identical to the ones used by the USGS webservice (see next section). Besides geomagnetic data
@@ -747,7 +752,7 @@ provided on the webpage. Current geomagnetic one-minute data can be obtained as 
 
         data = read("https://cobs.zamg.ac.at/gsa/webservice/query.php?id=WIC")
 
-#### 3.3.12 The USGS webservice
+#### 3.3.13 The USGS webservice
 
 The [USGS webservice](https://www.usgs.gov/tools/web-service-geomagnetism-data) allows you accessing realtime data and many other data sources 
 from basically all USGS observatories. Besides the USGS also provides spot basevalue measurements and meta information.
@@ -756,7 +761,7 @@ observatory (i.e. Bolder - BOU) can be obtained as follows:
 
         data = read("https://geomag.usgs.gov/ws/data/?id=BOU")
 
-#### 3.3.13 Getting Index data from the GFZ Potsdam
+#### 3.3.14 Getting Index data from the GFZ Potsdam
 
 Getting Index data from the GFZ Potsdam:
 
@@ -768,14 +773,14 @@ Getting *kp* data from the GFZ Potsdam (old variant):
 
         data = read(r'http://www-app3.gfz-potsdam.de/kp_index/qlyymm.tab')
 
-#### 3.3.14 Accessing the WDC FTP Server
+#### 3.3.15 Accessing the WDC FTP Server
 
 Getting magnetic data directly from an online source such as the WDC using FTP access can be accomplished as follows. 
 If the FTP Server requires authentication you can just add the credentials into the FTP call like 'ftp:USER'
 
         data = read('ftp://ftp.nmh.ac.uk/wdc/obsdata/hourval/single_year/2011/fur2011.wdc')
 
-#### 3.3.15 NEIC data
+#### 3.3.16 NEIC data
 
 There are many non-magnetic data sources which are supported by MagPy and which might be helpful for interpreting
 signals. One of these sources considers seismological event data from the USGS webservice. Recent global seismic events 
@@ -786,7 +791,7 @@ exceeding magnitude 4.5 can be obtained as follows:
 Typically you will not treat the quake data set as timeseries but use this information as markers and signal identifiers.
 For this purpose you can convert the obtained time series into a flagging class as shown in section 6.5.
 
-#### 3.3.16 NOAA data: ACE, DSCOVR and GOES
+#### 3.3.17 NOAA data: ACE, DSCOVR and GOES
 
 A number of data sources from NASA and the NOAA National Geophysical Data Center related to space weather analysis by 
 the Space Weather  Prediction Center [SWPC](https://www.swpc.noaa.gov/products) are supported by MagPy. You can 
@@ -806,7 +811,7 @@ Finally, X-ray data from GOES is supported to identify flare signatures:
         xray = read("https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json")
 
 
-#### 3.3.17 The webservice of ISGI: International Service of Geomagnetic Indices
+#### 3.3.18 The webservice of ISGI: International Service of Geomagnetic Indices
 
 Using The [ISGI](https://isgi.unistra.fr/ws_documentation.php) webservice requires an access TOKEN. Please consult the 
 homepage of ISGI on how to obtain such TOKEN and available indices. Only the ISGI json format is supported.

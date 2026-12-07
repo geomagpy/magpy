@@ -4,11 +4,16 @@ Installation instructions can be found on the main download page.
 ####v<2.0.4>, <2027-XX-XX> --
 
 2.0.4 fixes:
+    - prevent overshooting in fitting when reading adopted baselines
 
 2.0.4 general:
     - modified the credential package and addcred method:
       preserved compatibility with old versions and now allowing for real
       encryption (addcred --help, manual 10.6)
+
+2.0.4 additions:
+    - updated manual
+
 
 ####v<2.0.3>, <2026-11-06> --
 

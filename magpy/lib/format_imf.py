@@ -1697,6 +1697,284 @@ def readBLV(filename, headonly=False, **kwargs):
     debug = kwargs.get('debug')
     getfile = True
 
+    stream = DataStream()
+    headers = stream.header if stream.header is not None else {}
+
+    year = 1900
+
+    # get day from filename (platform independent)
+    theday = extract_date_from_string(filename)
+    try:
+        year = str(theday[0].year)
+    except Exception:
+        pass
+
+    try:
+        if starttime:
+            if not theday[-1] >= datetime.date(testtime(starttime)):
+                getfile = False
+        if endtime:
+            if not theday[0] <= datetime.date(testtime(endtime)):
+                getfile = False
+    except Exception:
+        # Date format not recognized. Need to read all files
+        getfile = True
+
+    array = [[] for _ in KEYLIST]
+    farray = [[] for _ in KEYLIST]
+    funclist = []
+    xpos = KEYLIST.index('dx')
+    ypos = KEYLIST.index('dy')
+    zpos = KEYLIST.index('dz')
+    fpos = KEYLIST.index('df')
+    dfpos = KEYLIST.index('f')
+    strpos = KEYLIST.index('str1')
+    scalarid = 'Scalar'
+    varioid = 'Variometer'
+    pierid = 'Pier'
+    obscode = ''
+    comments = ''
+
+    def _fit_segment(segment_array):
+        """
+        Fits an adopted baseline segment without Runge overshoots.
+        """
+        if len(segment_array[0]) == 0:
+            return []
+
+        tempstream = DataStream(
+            header={},
+            ndarray=np.asarray([np.asarray(el) for el in segment_array], dtype=object)
+        )
+        tempstream = tempstream._remove_nancolumns()
+        n = len(tempstream)
+
+        if n == 0:
+            return []
+
+        if debug:
+            print("Fitting from {} to {} (n={})".format(
+                tempstream.ndarray[0][0], tempstream.ndarray[0][-1], n
+            ))
+
+        # Prevent overshoots: linear fit for short segments, cubic spline with
+        # at least ~7 days per knot for longer segments
+        if n < 6:
+            degree = 1
+            knotstep = 0.5
+        else:
+            degree = 3
+            knotstep = min(0.5, max(0.05, 7.0 / n))
+
+        segment_funcs = []
+        try:
+            func1 = tempstream.fit(
+                [KEYLIST[xpos], KEYLIST[ypos], KEYLIST[zpos]],
+                fitfunc='spline',
+                fitdegree=degree,
+                knotstep=knotstep
+            )
+            segment_funcs.append(func1)
+        except Exception as e:
+            logger.warning("readBLV: Component fit failed for segment: {}".format(e))
+
+        # Only fit df if valid non-NaN values exist
+        if len(tempstream.ndarray[fpos]) > 0:
+            f_vals = np.asarray(tempstream.ndarray[fpos], dtype=float)
+            if not np.all(np.isnan(f_vals)):
+                try:
+                    func2 = tempstream.fit(
+                        [KEYLIST[fpos]],
+                        fitfunc='spline',
+                        fitdegree=degree,
+                        knotstep=knotstep
+                    )
+                    segment_funcs.append(func2)
+                except Exception as e:
+                    logger.warning("readBLV: Scalar (df) fit failed for segment: {}".format(e))
+
+        return segment_funcs
+
+    starfound = []
+    if getfile:
+        with open(filename, 'rt') as fh:
+            for line in fh:
+                if line.isspace():
+                    continue
+                elif len(line) in [26, 27] and not len(starfound) > 0:
+                    # Header line (data info)
+                    block = line.split()
+                    year = block[-1]
+                    headers['DataComponents'] = block[0]
+                    headers['col-{}'.format(KEYLIST[fpos])] = 'f base'
+                    headers['unit-col-{}'.format(KEYLIST[fpos])] = 'nT'
+                    headers['col-{}'.format(KEYLIST[zpos])] = 'z base'
+                    headers['unit-col-{}'.format(KEYLIST[zpos])] = 'nT'
+                    headers['unit-col-{}'.format(KEYLIST[xpos])] = 'nT'
+                    comps_upper = headers['DataComponents'].upper()
+                    if comps_upper.startswith('HDZ'):
+                        headers['col-{}'.format(KEYLIST[xpos])] = 'h base'
+                        headers['col-{}'.format(KEYLIST[ypos])] = 'd base'
+                        headers['unit-col-{}'.format(KEYLIST[ypos])] = 'deg'
+                    elif comps_upper.startswith('XYZ'):
+                        headers['col-{}'.format(KEYLIST[xpos])] = 'x base'
+                        headers['col-{}'.format(KEYLIST[ypos])] = 'y base'
+                        headers['unit-col-{}'.format(KEYLIST[ypos])] = 'nT'
+                    elif comps_upper.startswith('DIF'):
+                        headers['col-{}'.format(KEYLIST[xpos])] = 'd base'
+                        headers['unit-col-{}'.format(KEYLIST[xpos])] = 'deg'
+                        headers['col-{}'.format(KEYLIST[ypos])] = 'i base'
+                        headers['unit-col-{}'.format(KEYLIST[ypos])] = 'deg'
+                        headers['col-{}'.format(KEYLIST[zpos])] = 'f base'
+                    elif comps_upper.startswith('UVZ'):
+                        headers['col-{}'.format(KEYLIST[xpos])] = 'u base'
+                        headers['col-{}'.format(KEYLIST[ypos])] = 'v base'
+                        headers['unit-col-{}'.format(KEYLIST[ypos])] = 'nT'
+                    headers['DataScaleX'] = float(block[1])
+                    headers['DataScaleZ'] = float(block[2])
+                    headers['StationID'] = block[3]
+                    obscode = block[3]
+                    headers['StationIAGAcode'] = block[3]
+
+                elif headonly:
+                    return
+
+                elif len(line) in [44, 45] and not len(starfound) > 1:
+                    # Block 1 - observed basevalues
+                    if mode != 'adopted':
+                        block = line.split()
+                        block = [
+                            np.nan if float(el) in [99999.00, 88888.00] else el
+                            for el in block
+                        ]
+                        dttime = datetime.strptime(year + '-' + block[0], "%Y-%j") + timedelta(hours=12)
+                        if dttime in array[0]:
+                            dttime = dttime + timedelta(seconds=1)
+                        array[0].append(dttime)
+                        comps = headers.get('DataComponents', '').upper()
+                        if comps.startswith('DIF'):
+                            array[xpos].append(float(block[1]) / 60.0)
+                        else:
+                            array[xpos].append(float(block[1]))
+                        if comps.startswith('HDZ') or comps.startswith('DIF'):
+                            array[ypos].append(float(block[2]) / 60.0)
+                        else:
+                            array[ypos].append(float(block[2]))
+                        array[zpos].append(float(block[3]))
+                        if float(block[4]) not in [999.0, 888.0]:
+                            array[fpos].append(float(block[4]))
+                        else:
+                            array[fpos].append(np.nan)
+
+                elif len(line) in [54, 55] and not len(starfound) > 1:
+                    # Block 2 - adopted basevalues
+                    block = line.split()
+                    if float(block[5]) in [999.0, 888.0]:
+                        block[5] = np.nan
+                    for idx_col in [1, 2, 3, 4]:
+                        if float(block[idx_col]) > 88887.0:
+                            block[idx_col] = np.nan
+
+                    dt = datetime.strptime(year + '-' + block[0], "%Y-%j") + timedelta(hours=12)
+                    comps = headers.get('DataComponents', '').upper()
+                    if comps.startswith('DIF'):
+                        xval = float(block[1]) / 60.0
+                    else:
+                        xval = float(block[1])
+                    if comps.startswith('HDZ') or comps.startswith('DIF'):
+                        yval = float(block[2]) / 60.0
+                    else:
+                        yval = float(block[2])
+                    zval = float(block[3])
+                    fval = float(block[4])
+                    dfval = float(block[5])
+                    strval = block[6]
+
+                    if mode == 'adopted':
+                        if strval in ['d', 'D']:
+                            if debug:
+                                print("Found break at {}".format(block[0]))
+                                print("Adding nan column for jumps in plot")
+                            array[0].append(dt - timedelta(days=0.5))
+                            array[xpos].append(np.nan)
+                            array[ypos].append(np.nan)
+                            array[zpos].append(np.nan)
+                            array[fpos].append(np.nan)
+                            array[dfpos].append(np.nan)
+                            array[strpos].append('a')
+                        array[0].append(dt)
+                        array[xpos].append(xval)
+                        array[ypos].append(yval)
+                        array[zpos].append(zval)
+                        array[fpos].append(fval)
+                        array[dfpos].append(dfval)
+                        array[strpos].append(strval)
+                    else:
+                        # A 'D' flag marks the start of a new baseline segment after a jump.
+                        # Close and fit the preceding segment first (if non-empty).
+                        if strval in ['d', 'D'] and len(farray[0]) > 0:
+                            funclist.extend(_fit_segment(farray))
+                            farray = [[] for _ in KEYLIST]
+
+                        farray[0].append(dt)
+                        farray[xpos].append(xval)
+                        farray[ypos].append(yval)
+                        farray[zpos].append(zval)
+                        farray[fpos].append(fval)
+                        farray[dfpos].append(dfval)
+                        farray[strpos].append(strval)
+
+                elif line.startswith('*'):
+                    starfound.append('*')
+                    if len(starfound) > 1 and mode != 'adopted':
+                        funclist.extend(_fit_segment(farray))
+                        farray = [[] for _ in KEYLIST]
+                        if debug:
+                            print("Done fitting adopted segments")
+
+                elif len(starfound) > 1:
+                    # Comment section
+                    if debug:
+                        print("Found comment section")
+                    logger.debug("Found comment section: {}".format(starfound))
+                    block = line.split()
+                    if len(block) > 1 and block[0].startswith('Scalar'):
+                        scalarid = block[1]
+                    elif len(block) > 1 and block[0].startswith('Vario'):
+                        varioid = block[1]
+                    elif len(block) > 1 and block[0].startswith('Pier'):
+                        pierid = block[1]
+                    else:
+                        comments += "{} ".format(line.strip())
+
+    array = [np.asarray(el) for el in array]
+    if len(funclist) > 0:
+        headers['DataFunctionObject'] = funclist
+    if comments:
+        headers['DataComments'] = comments
+    if varioid == 'Variometer':
+        varioid += obscode.upper()
+    if scalarid == 'Scalar':
+        scalarid += obscode.upper()
+    if pierid == 'Pier':
+        pierid += obscode.upper()
+    headers['DataFormat'] = 'MagPyDI'
+    headers['DataType'] = 'MagPyDI0.1'
+    headers['SensorID'] = 'BLV_{}_{}_{}'.format(varioid, scalarid, pierid)
+
+    return DataStream(header=headers, ndarray=np.asarray(array, dtype=object))
+
+"""
+def readBLV(filename, headonly=False, **kwargs):
+    #""
+    Reading INTERMAGNET BLV data format (IBFV2.00)
+    #""
+    starttime = kwargs.get('starttime')
+    endtime = kwargs.get('endtime')
+    mode = kwargs.get('mode')
+    debug = kwargs.get('debug')
+    getfile = True
+
     fh = open(filename, 'rt')
     # read file and split text into channels
     stream = DataStream()
@@ -1933,7 +2211,7 @@ def readBLV(filename, headonly=False, **kwargs):
     headers['SensorID'] = 'BLV_{}_{}_{}'.format(varioid,scalarid,pierid)
 
     return DataStream(header=headers, ndarray=np.asarray(array,dtype=object))
-
+"""
 
 def writeBLV(datastream, filename, **kwargs):
     """
@@ -2041,9 +2319,9 @@ def writeBLV(datastream, filename, **kwargs):
         if not fitfunc:
             fitfunc = 'spline'
         if not fitdegree:
-            fitdegree = 5
+            fitdegree = 3
         if not knotstep:
-            knotstep = 0.1
+            knotstep = 0.3
         if not keys:
             keys = ['dx','dy','dz']#,'df']
         parameterlist = [[date2num(t1),date2num(t2),extradays,fitfunc,fitdegree,knotstep,keys]]
