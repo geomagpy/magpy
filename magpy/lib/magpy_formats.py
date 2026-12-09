@@ -280,11 +280,14 @@ def isFormat(filename, format_type):
     elif (format_type == "NOAAACE"): # NOAA ACE Satellite data
         if (isNOAAACE(filename)):
             return True
-    elif (format_type == "DSCOVR"):  # NOAA DSCOVR Satellite data
-        if (isDSCOVR(filename)):
+    elif (format_type == "RTSW"):  # NOAA RTSW Satellite data
+        if (isRTSW(filename)):
             return True
     elif (format_type == "XRAY"):  # NOAA GOES XRAY Satellite data
         if (isXRAY(filename)):
+            return True
+    elif (format_type == "DSCOVR"):  # NOAA DSCOVR Satellite data - defunc - fallback for old data, new is covered by RTSW
+        if (isDSCOVR(filename)):
             return True
     elif (format_type == "NETCDF"): # NetCDF format, NOAA DSCOVR satellite data
         if (isNETCDF(filename)):
@@ -428,6 +431,8 @@ def readFormat(filename, format_type, headonly=False, **kwargs):
         return readGFZTMP(filename, headonly, **kwargs)
     elif (format_type == "NOAAACE"):
         return readNOAAACE(filename, headonly, **kwargs)
+    elif (format_type == "RTSW"):
+        return readRTSW(filename, headonly, **kwargs)
     elif (format_type == "DSCOVR"):
         return readDSCOVR(filename, headonly, **kwargs)
     elif (format_type == "XRAY"):

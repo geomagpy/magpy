@@ -794,7 +794,19 @@ For this purpose you can convert the obtained time series into a flagging class 
 #### 3.3.17 NOAA data: ACE, DSCOVR and GOES
 
 A number of data sources from NASA and the NOAA National Geophysical Data Center related to space weather analysis by 
-the Space Weather  Prediction Center [SWPC](https://www.swpc.noaa.gov/products) are supported by MagPy. You can 
+the Space Weather  Prediction Center [SWPC](https://www.swpc.noaa.gov/products) are supported by MagPy. 
+Please note: Beginning with version 2.0.4 MagPy's NOAA library supports the NOAA RTSW webserice, which allows to obtain solar wind data from any active L1 satellite. Data is imported as in the older ACE and DSCVR libraries adding an additional column (str1) containing the active source. 
+
+        mag = read("https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json")
+        plasma = read("https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json")
+
+A possible additional option for these imports is *active_only*, which is set to True on default. 
+
+X-ray data from GOES is supported to identify flare signatures: 
+
+        xray = read("https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json")
+
+The following examples are outdated and will eventually not work any more when you try to open the webservices. The libraries are however still contained in MagPy to open any files previously downloaded from those sources. You can 
 directly access data from the Advanced Composition Explorer ([ACE](https://izw1.caltech.edu/ACE/)) using this syntax:
 
         ace = read("https://sohoftp.nascom.nasa.gov/sdb/goes/ace/daily/20221122_ace_swepam_1m.txt")
@@ -804,11 +816,6 @@ satellite for ACE and its data can be obtained here:
 
         dscovr_plasma = read("http://services.swpc.noaa.gov/products/solar-wind/plasma-3-day.json")
         dscovr_mag = read("http://services.swpc.noaa.gov/products/solar-wind/mag-3-day.json")
-
-
-Finally, X-ray data from GOES is supported to identify flare signatures: 
-
-        xray = read("https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json")
 
 
 #### 3.3.18 The webservice of ISGI: International Service of Geomagnetic Indices

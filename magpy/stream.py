@@ -271,6 +271,7 @@ SUPPORTED_FORMATS = {
                 'GFZCDF':['r', 'GFZ CDF variant'],
                 'PYCDF':['rw', 'MagPy CDF variant'],
                 'NOAAACE':['r', 'NOAA ACE satellite data format'],
+                'RTSW': ['r', 'NOAA real time solar wind data'],
                 'DSCOVR':['r', 'NOAA JSON format for DSCOVR data'],
                 'XRAY':['r', 'GOES XRAY JSON format'],
                 'NETCDF':['r', 'NetCDF4 format, NOAA DSCOVR satellite data archive format'],

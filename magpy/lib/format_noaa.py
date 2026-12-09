@@ -1,11 +1,11 @@
 """
 MagPy
-NOAA ACE  input filter
-Updated by Roman Leonhardt October 2024
+NOAA ACE & RTSW input filter
+Updated by Roman Leonhardt October 2024 / Extended 2026
 - contains test and read function
 """
 
-from magpy.stream import DataStream, merge_streams
+from magpy.stream import DataStream, merge_streams, magpyversion
 import os
 import re
 import numpy as np
@@ -14,9 +14,11 @@ import dateutil.parser as dparser
 from magpy.core.methods import testtime, test_timestring
 import json
 import logging
+
 logger = logging.getLogger(__name__)
 
-KEYLIST=DataStream().KEYLIST
+KEYLIST = DataStream().KEYLIST
+
 
 def isNOAAACE(filename):
     """
@@ -24,17 +26,17 @@ def isNOAAACE(filename):
     """
     try:
         with open(filename, "rt") as fi:
-            temp1= fi.readline()
-            temp2= fi.readline()
-            temp3= fi.readline()
-    except:
+            temp1 = fi.readline()
+            temp2 = fi.readline()
+            temp3 = fi.readline()
+    except Exception:
         return False
     try:
         if not temp1.startswith(':'):
             return False
-        if not 'NOAA' in temp3:
+        if 'NOAA' not in temp3:
             return False
-    except:
+    except Exception:
         return False
     logger.info("format_noaa: Found ACE file %s" % filename)
     return True
@@ -71,36 +73,30 @@ def readNOAAACE(filename, headonly=False, **kwargs):
         Differential Proton 310-580 keV Flux [particles/cm2-s-ster-MeV]         var3
         Differential Proton 795-1193 keV Flux [particles/cm2-s-ster-MeV]        var4
         Differential Proton 1060-1900 keV Flux [particles/cm2-s-ster-MeV]       var5
-
     """
     starttime = kwargs.get('starttime')
     endtime = kwargs.get('endtime')
-    # Use only clean data (status var S = 0)
     cleandata = kwargs.get('cleandata')
     getfile = True
     tmpdaystring = ''
     daystring = ''
     KEYLIST = DataStream().KEYLIST
 
-    if cleandata == None:
+    if cleandata is None:
         cleandata = True
 
     fh = open(filename, 'rt')
-    # read file and split text into channels
     stream = DataStream()
-    #stream = DataStream([],{})
-    # Check whether header infromation is already present
     if stream.header is None:
         headers = {}
     else:
         headers = stream.header
 
-    # get day from filename (platform independent)
     splitpath = os.path.split(filename)
     try:
         splitname = splitpath[1].split('_')
-        if len(splitname) == 3: # file is current file
-            tmpdaystring = datetime.strftime(datetime.now(timezone.utc).replace(tzinfo=None),'%Y%m%d')
+        if len(splitname) == 3:
+            tmpdaystring = datetime.strftime(datetime.now(timezone.utc).replace(tzinfo=None), '%Y%m%d')
             datatype = splitpath[1].split('_')[1]
         elif len(splitname) == 4:
             tmpdaystring = splitpath[1].split('_')[0]
@@ -111,18 +107,16 @@ def readNOAAACE(filename, headonly=False, **kwargs):
         elif len(splitname) == 6:
             tmpdaystring = splitpath[1].split('_')[2]
             datatype = splitpath[1].split('_')[2]
-        daystring = re.findall(r'\d+',tmpdaystring)[0]
-        day = datetime.strftime(datetime.strptime(daystring, "%Y%m%d"),"%Y-%m-%d")
-        # Select only files within eventually defined time range
+        daystring = re.findall(r'\d+', tmpdaystring)[0]
+        day = datetime.strftime(datetime.strptime(daystring, "%Y%m%d"), "%Y-%m-%d")
         if starttime:
-            if not datetime.strptime(day,'%Y-%m-%d') >= datetime.strptime(datetime.strftime(testtime(starttime),'%Y-%m-%d'),'%Y-%m-%d'):
+            if not datetime.strptime(day, '%Y-%m-%d') >= datetime.strptime(datetime.strftime(testtime(starttime), '%Y-%m-%d'), '%Y-%m-%d'):
                 getfile = False
         if endtime:
-            if not datetime.strptime(day,'%Y-%m-%d') <= datetime.strptime(datetime.strftime(testtime(endtime),'%Y-%m-%d'),'%Y-%m-%d'):
+            if not datetime.strptime(day, '%Y-%m-%d') <= datetime.strptime(datetime.strftime(testtime(endtime), '%Y-%m-%d'), '%Y-%m-%d'):
                 getfile = False
-    except:
+    except Exception:
         if splitpath[0] == '/tmp':
-            # internet file accessed
             pass
         else:
             logger.warning("Could not identify typical NOAA date in %s. Reading all ..." % daystring)
@@ -148,21 +142,17 @@ def readNOAAACE(filename, headonly=False, **kwargs):
 
         for line in fh:
             if line.isspace():
-                # blank line
                 continue
             elif line.startswith(':'):
-                # data info
                 pass
             elif line.startswith('#'):
                 if line.startswith('# Units:'):
-                    unitline = line.replace('# Units:','')
+                    unitline = line.replace('# Units:', '')
                     unitelem = unitline.split()
                     unit = unitelem[-1]
                     colname = ''
                     keytypes = ['time', 'str1']
-                    # NOTE: Some keys repeat themselves. They are ordered so that they do not
-                    # double in 1min and 5min combined datasets.
-                    for i in range(len(unitelem)-1):
+                    for i in range(len(unitelem) - 1):
                         colname += unitelem[i]
                     if colname == 'Protondensity':
                         headers['col-var1'] = colname
@@ -207,136 +197,63 @@ def readNOAAACE(filename, headonly=False, **kwargs):
                         headers['unit-col-t1'] = 'degrees'
                         headers['unit-col-t2'] = 'degrees'
             elif headonly:
-                # skip data for option headonly
                 continue
             else:
                 nanval = np.nan
-                #row = LineStruct()
                 dataelem = line.split()
-                date = datetime(int(dataelem[0]),int(dataelem[1]),int(dataelem[2]),int(dataelem[3][:2]),int(dataelem[3][2:]))
+                date = datetime(int(dataelem[0]), int(dataelem[1]), int(dataelem[2]), int(dataelem[3][:2]), int(dataelem[3][2:]))
                 status = int(dataelem[6])
-                #row.time = date2num(date)
                 array[indstr1].append(status)
                 array[indtime].append(date)
-                if cleandata == True:
-                    if status == 0: # indicates good data
-                        usedata = True
-                    else:
-                        usedata = False
-                elif cleandata == False:
+                if cleandata:
+                    usedata = (status == 0)
+                else:
                     usedata = True
 
                 if usedata:
                     if datatype == 'swepam':
-                        if (float(dataelem[7]) > -9999):
-                            array[indvar1].append(float(dataelem[7]))
-                        else:
-                            array[indvar1].append(nanval)
-                        if (float(dataelem[8]) > -9999):
-                            array[indvar2].append(float(dataelem[8]))
-                        else:
-                            array[indvar2].append(nanval)
-                        if (float(dataelem[9]) > -9999):
-                            array[indvar3].append(float(dataelem[9]))
-                        else:
-                            array[indvar3].append(nanval)
+                        array[indvar1].append(float(dataelem[7]) if float(dataelem[7]) > -9999 else nanval)
+                        array[indvar2].append(float(dataelem[8]) if float(dataelem[8]) > -9999 else nanval)
+                        array[indvar3].append(float(dataelem[9]) if float(dataelem[9]) > -9999 else nanval)
                     elif datatype == 'sis':
-                        if (float(dataelem[7]) > -9999):
-                            array[indx].append(float(dataelem[7]))
-                        else:
-                            array[indx].append(nanval)
-                        if (float(dataelem[8]) == 0): # status of high energy
+                        array[indx].append(float(dataelem[7]) if float(dataelem[7]) > -9999 else nanval)
+                        if float(dataelem[8]) == 0:
                             keytypes.append('y')
-                            if (float(dataelem[9]) > -9999):
-                                array[indy].append(float(dataelem[9]))
-                            else:
-                                array[indy].append(nanval)
+                            array[indy].append(float(dataelem[9]) if float(dataelem[9]) > -9999 else nanval)
                         else:
                             array[indy].append(nanval)
                     elif datatype == 'mag':
-                        if (float(dataelem[7]) > -9999):
-                            array[indx].append(float(dataelem[7]))
-                        else:
-                            array[indx].append(nanval)
-                        if (float(dataelem[8]) > -9999):
-                            array[indy].append(float(dataelem[8]))
-                        else:
-                            array[indy].append(nanval)
-                        if (float(dataelem[9]) > -9999):
-                            array[indz].append(float(dataelem[9]))
-                        else:
-                            array[indz].append(nanval)
-                        if (float(dataelem[10]) > -9999):
-                            array[indf].append(float(dataelem[10]))
-                        else:
-                            array[indf].append(nanval)
-                        if (float(dataelem[11]) > -9999):
-                            array[indt1].append(float(dataelem[11]))
-                        else:
-                            array[indt1].append(nanval)
-                        if (float(dataelem[12]) > -9999):
-                            array[indt2].append(float(dataelem[12]))
-                        else:
-                            array[indt2].append(nanval)
+                        array[indx].append(float(dataelem[7]) if float(dataelem[7]) > -9999 else nanval)
+                        array[indy].append(float(dataelem[8]) if float(dataelem[8]) > -9999 else nanval)
+                        array[indz].append(float(dataelem[9]) if float(dataelem[9]) > -9999 else nanval)
+                        array[indf].append(float(dataelem[10]) if float(dataelem[10]) > -9999 else nanval)
+                        array[indt1].append(float(dataelem[11]) if float(dataelem[11]) > -9999 else nanval)
+                        array[indt2].append(float(dataelem[12]) if float(dataelem[12]) > -9999 else nanval)
                     elif datatype == 'epam':
-                        if (float(dataelem[7]) > -9999):
-                            array[indz].append(float(dataelem[7]))
+                        array[indz].append(float(dataelem[7]) if float(dataelem[7]) > -9999 else nanval)
+                        array[indf].append(float(dataelem[8]) if float(dataelem[8]) > -9999 else nanval)
+                        if float(dataelem[9]) == 0:
+                            array[indvar1].append(float(dataelem[10]) if float(dataelem[10]) > -9999 else nanval)
+                            array[indvar2].append(float(dataelem[11]) if float(dataelem[11]) > -9999 else nanval)
+                            array[indvar3].append(float(dataelem[12]) if float(dataelem[12]) > -9999 else nanval)
+                            array[indvar4].append(float(dataelem[13]) if float(dataelem[13]) > -9999 else nanval)
+                            array[indvar5].append(float(dataelem[14]) if float(dataelem[14]) > -9999 else nanval)
                         else:
-                            array[indz].append(nanval)
-                        if (float(dataelem[8]) > -9999):
-                            array[indf].append(float(dataelem[8]))
-                        else:
-                            array[indf].append(nanval)
-                        if (float(dataelem[9]) == 0):
-                            if (float(dataelem[10]) > -9999):
-                                array[indvar1].append(float(dataelem[10]))
-                            else:
-                                array[indvar1].append(nanval)
-                            if (float(dataelem[11]) > -9999):
-                                array[indvar2].append(float(dataelem[11]))
-                            else:
-                                array[indvar2].append(nanval)
-                            if (float(dataelem[12]) > -9999):
-                                array[indvar3].append(float(dataelem[12]))
-                            else:
-                                array[indvar3].append(nanval)
-                            if (float(dataelem[13]) > -9999):
-                                array[indvar4].append(float(dataelem[13]))
-                            else:
-                                array[indvar4].append(nanval)
-                            if (float(dataelem[14]) > -9999):
-                                array[indvar5].append(float(dataelem[14]))
-                            else:
-                                array[indvar5].append(nanval)
-                        else:
-                            array[indvar1].append(nanval)
-                            array[indvar2].append(nanval)
-                            array[indvar3].append(nanval)
-                            array[indvar4].append(nanval)
-                            array[indvar5].append(nanval)
+                            for idx_v in [indvar1, indvar2, indvar3, indvar4, indvar5]:
+                                array[idx_v].append(nanval)
                 else:
                     if datatype == 'swepam':
-                        array[indvar1].append(nanval)
-                        array[indvar2].append(nanval)
-                        array[indvar3].append(nanval)
+                        for idx_v in [indvar1, indvar2, indvar3]:
+                            array[idx_v].append(nanval)
                     elif datatype == 'sis':
                         array[indx].append(nanval)
                         array[indy].append(nanval)
                     elif datatype == 'mag':
-                        array[indx].append(nanval)
-                        array[indy].append(nanval)
-                        array[indz].append(nanval)
-                        array[indf].append(nanval)
-                        array[indt1].append(nanval)
-                        array[indt2].append(nanval)
+                        for idx_v in [indx, indy, indz, indf, indt1, indt2]:
+                            array[idx_v].append(nanval)
                     elif datatype == 'epam':
-                        array[indz].append(nanval)
-                        array[indf].append(nanval)
-                        array[indvar1].append(nanval)
-                        array[indvar2].append(nanval)
-                        array[indvar3].append(nanval)
-                        array[indvar4].append(nanval)
-                        array[indvar5].append(nanval)
+                        for idx_v in [indz, indf, indvar1, indvar2, indvar3, indvar4, indvar5]:
+                            array[idx_v].append(nanval)
     fh.close()
 
     if datatype == 'swepam':
@@ -349,11 +266,185 @@ def readNOAAACE(filename, headonly=False, **kwargs):
         keytypes = ['time', 'str1', 'z', 'f', 'var1', 'var2', 'var3', 'var4', 'var5']
 
     for key in keytypes:
-        array[KEYLIST.index(key)] = np.asarray(array[KEYLIST.index(key)],dtype=object)
+        array[KEYLIST.index(key)] = np.asarray(array[KEYLIST.index(key)], dtype=object)
 
     headers["DataFormat"] = "NOAATXT"
 
-    return DataStream(header=headers, ndarray=np.asarray(array,dtype=object))
+    return DataStream(header=headers, ndarray=np.asarray(array, dtype=object))
+
+
+def isRTSW(filename):
+    """
+    Checks whether a file is NOAA SWPC Real-Time Solar Wind (RTSW) JSON format
+    (e.g., rtsw_wind_1m.json or rtsw_mag_1m.json).
+    """
+    try:
+        with open(filename, 'r', encoding='utf-8') as jsonfile:
+            j = json.load(jsonfile)
+    except Exception:
+        return False
+
+    if not isinstance(j, list) or len(j) == 0 or not isinstance(j[0], dict):
+        return False
+
+    first = j[0]
+    if 'time_tag' not in first:
+        return False
+
+    # Exclude GOES X-Ray JSON
+    if 'flux' in first and 'electron_correction' in first:
+        return False
+
+    # Check for RTSW plasma (wind) or magnetic field (mag) keys
+    plasma_keys = {'proton_speed', 'proton_density', 'proton_temperature'}
+    mag_keys = {'bx_gsm', 'by_gsm', 'bz_gsm', 'bt'}
+    if plasma_keys.intersection(first.keys()) or mag_keys.intersection(first.keys()):
+        logger.info("format_noaa: Found NOAA RTSW JSON file %s" % filename)
+        return True
+
+    return False
+
+
+def readRTSW(filename, headonly=False, starttime=None, endtime=None, active_only=True, debug=False, **kwargs):
+    """
+    Reads NOAA SWPC Real-Time Solar Wind (RTSW) JSON files:
+    - Plasma: https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json
+    - Mag:    https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json
+
+    Key assignment follows MagPy NOAA/ACE conventions:
+        *MAG (rtsw_mag_1m.json):
+            bx_gsm [nT]              -> x
+            by_gsm [nT]              -> y
+            bz_gsm [nT]              -> z
+            bt [nT]                  -> f
+            lat_gsm [deg]            -> t1
+            lon_gsm [deg]            -> t2
+        *PLASMA (rtsw_wind_1m.json):
+            proton_density [cm^-3]   -> var1
+            proton_speed [km/s]      -> var2
+            proton_temperature [K]   -> var3
+        *METADATA:
+            source (e.g. DSCOVR/ACE) -> str1
+    """
+    header = {}
+    array = [[] for _ in KEYLIST]
+
+    with open(filename, 'r', encoding='utf-8') as jsonfile:
+        dataset = json.load(jsonfile)
+
+    if not dataset or not isinstance(dataset, list):
+        return DataStream(header=header)
+
+    sample = dataset[0]
+    is_mag = any(k in sample for k in ('bx_gsm', 'by_gsm', 'bz_gsm', 'bt'))
+    is_plasma = any(k in sample for k in ('proton_speed', 'proton_density', 'proton_temperature'))
+
+    header['DataFormat'] = 'NOAARTSW'
+    header['StationInstitution'] = 'NOAA SWPC'
+    header['StationID'] = 'NOAA'
+
+    # Field mapping: (json_key, magpy_key, display_name, unit)
+    field_map = []
+    if is_mag:
+        header['SensorName'] = 'RTSW_MAG'
+        header['SensorType'] = 'Magnetometer'
+        field_map.extend([
+            ('bx_gsm', 'x', 'Bx', 'nT'),
+            ('by_gsm', 'y', 'By', 'nT'),
+            ('bz_gsm', 'z', 'Bz', 'nT'),
+            ('bt', 'f', 'Bt', 'nT'),
+            ('lat_gsm', 't1', 'Lat', 'deg'),
+            ('lon_gsm', 't2', 'Lon', 'deg'),
+        ])
+    if is_plasma:
+        header['SensorName'] = 'RTSW_PLASMA' if not is_mag else 'RTSW_COMBINED'
+        header['SensorType'] = 'SolarWindPlasma' if not is_mag else 'SolarWind'
+        field_map.extend([
+            ('proton_density', 'var1', 'Proton density', 'cm^-3'),
+            ('proton_speed', 'var2', 'Solar wind speed', 'km/s'),
+            ('proton_temperature', 'var3', 'Ion temperature', 'K'),
+        ])
+
+    active_fields = []
+    for json_key, magpy_key, col_name, unit in field_map:
+        if json_key in sample:
+            header['col-' + magpy_key] = col_name
+            header['unit-col-' + magpy_key] = unit
+            active_fields.append((json_key, KEYLIST.index(magpy_key)))
+
+    has_source = 'source' in sample
+    if has_source:
+        header['col-str1'] = 'Source'
+
+    # Sort chronologically (RTSW feeds are typically newest-first)
+    def parse_ts(entry):
+        ts_str = entry.get('time_tag', '')
+        dt = test_timestring(str(ts_str))
+        if isinstance(dt, datetime):
+            return dt.replace(tzinfo=None)
+        return dparser.parse(str(ts_str)).replace(tzinfo=None)
+
+    valid_entries = []
+    sources_seen = set()
+    st_dt = testtime(starttime) if starttime else None
+    et_dt = testtime(endtime) if endtime else None
+
+    for row in dataset:
+        if not isinstance(row, dict) or 'time_tag' not in row:
+            continue
+        if active_only and ('active' in row) and (row.get('active') is False):
+            continue
+        try:
+            dt = parse_ts(row)
+        except Exception:
+            continue
+        if st_dt and dt < st_dt:
+            continue
+        if et_dt and dt > et_dt:
+            continue
+        valid_entries.append((dt, row))
+        if has_source and row.get('source'):
+            sources_seen.add(str(row.get('source')))
+
+    valid_entries.sort(key=lambda item: item[0])
+
+    if sources_seen:
+        src_label = "_".join(sorted(sources_seen))
+        header['SensorDataLogger'] = src_label
+        #header['SensorID'] = "{}_{}_0001".format(header.get('SensorName', 'RTSW'), src_label)
+        header['SensorID'] = "{}_0001".format(header.get('SensorName', 'RTSW_OTHER'))
+        header['DataID'] = "{}_0001".format(header.get('SensorID',"RTSW_OTHER_0001"))
+
+    if not headonly:
+        ind_time = KEYLIST.index('time')
+        ind_str1 = KEYLIST.index('str1')
+
+        for dt, row in valid_entries:
+            array[ind_time].append(dt)
+            if has_source:
+                array[ind_str1].append(str(row.get('source', '')))
+            for json_key, col_idx in active_fields:
+                val = row.get(json_key)
+                if val is None:
+                    array[col_idx].append(np.nan)
+                else:
+                    try:
+                        fval = float(val)
+                        array[col_idx].append(np.nan if fval <= -9999 else fval)
+                    except (ValueError, TypeError):
+                        array[col_idx].append(np.nan)
+
+    used_indices = [KEYLIST.index('time')] + [idx for _, idx in active_fields]
+    if has_source:
+        used_indices.append(KEYLIST.index('str1'))
+
+    for idx in used_indices:
+        array[idx] = np.asarray(array[idx], dtype=object)
+
+    if debug:
+        logger.debug("readRTSW: Loaded %d records from %s", len(valid_entries), filename)
+
+    return DataStream([], header, np.asarray(array, dtype=object))
 
 
 def isDSCOVR(filename):
@@ -383,7 +474,8 @@ def isDSCOVR(filename):
 
 def readDSCOVR(filename, headonly=False, **kwargs):
     """
-    Reading JSON format data.
+    Reading DSCVR JSON format data.
+    Please note: DSCVR data is obsolete - I keep this library for old data
     """
     stream = DataStream()
     header = {}
@@ -459,55 +551,46 @@ def readDSCOVR(filename, headonly=False, **kwargs):
 
 def isXRAY(filename):
     """
-    Checks whether a file is DSCOVR JSON format.
+    Checks whether a file is GOES XRAY JSON format.
     """
     try:
         jsonfile = open(filename, 'r')
         j = json.load(jsonfile)
-    except:
+    except Exception:
         return False
     try:
         if j.get("domain").get("type") == 'Domain':
-            # Found Coverage json - use separate filter
             return False
-    except:
+    except Exception:
         pass
-    # j is a list of dictionaries in case of GOES
     try:
-        if j[0].get("flux",'') and j[0].get("electron_correction",''):
-            # Found GOES data
+        if j[0].get("flux", '') and j[0].get("electron_correction", ''):
             pass
         else:
             return False
-    except:
-        pass
+    except Exception:
+        return False
     return True
+
 
 def readXRAY(filename, headonly=False, **kwargs):
     """
-    #xray = 'https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json'
-    #path = '/home/cobs/SPACE/incoming/GOES/16'
-    :param source:
-    :param debug:
-    :return:
+    Reads GOES X-ray JSON data (e.g. xrays-6-hour.json).
     """
     debug = kwargs.get('debug')
-    stream = DataStream()
     array1 = [[] for key in KEYLIST]
     array2 = [[] for key in KEYLIST]
     header = {}
     sat = 0
 
     header['SensorName'] = 'XRS'
-    header['SensorGroup'] =  'GOES SolarSatellite'
-    header['SensorType'] =  'XRS'
+    header['SensorGroup'] = 'GOES SolarSatellite'
+    header['SensorType'] = 'XRS'
 
     with open(filename, 'r') as jsonfile:
         data = json.load(jsonfile)
         logger.info('Read: %s, Format: %s ' % (filename, "JSON"))
 
-        #with urllib.request.urlopen(source) as url:
-        #data = json.loads(url.read().decode())
         if debug:
             print("DEBUG", data)
         pos1 = KEYLIST.index('x')
@@ -517,25 +600,20 @@ def readXRAY(filename, headonly=False, **kwargs):
                 date = dparser.parse(element.get('time_tag'))
                 array1[0].append(date.replace(tzinfo=None))
                 array1[pos1].append(float(element.get('flux')))
-                array1[pos1+1].append(float(element.get('observed_flux')))
-                array1[pos1+2].append(float(element.get('electron_correction')))
-                array1[pos1+3].append(int(element.get('electron_contaminaton')))
+                array1[pos1 + 1].append(float(element.get('observed_flux')))
+                array1[pos1 + 2].append(float(element.get('electron_correction')))
+                array1[pos1 + 3].append(int(element.get('electron_contaminaton')))
                 sat = element.get('satellite')
-                #print (date)
             else:
                 date = dparser.parse(element.get('time_tag'))
-                var1 = float(element.get('flux'))
-                var2 = float(element.get('observed_flux'))
-                var3 = float(element.get('electron_correction'))
-                var4 = int(element.get('electron_contaminaton'))
                 array2[0].append(date.replace(tzinfo=None))
                 array2[pos2].append(float(element.get('flux')))
-                array2[pos2+1].append(float(element.get('observed_flux')))
-                array2[pos2+2].append(float(element.get('electron_correction')))
-                array2[pos2+3].append(int(element.get('electron_contaminaton')))
+                array2[pos2 + 1].append(float(element.get('observed_flux')))
+                array2[pos2 + 2].append(float(element.get('electron_correction')))
+                array2[pos2 + 3].append(int(element.get('electron_contaminaton')))
                 sat = element.get('satellite')
-        header['SensorDataLogger'] =  'GOES{}'.format(sat)
-        header['SensorID'] = "{}_{}_0001".format(header.get('SensorName'),header.get('SensorDataLogger'))
+        header['SensorDataLogger'] = 'GOES{}'.format(sat)
+        header['SensorID'] = "{}_{}_0001".format(header.get('SensorName'), header.get('SensorDataLogger'))
         header['col-x'] = '0.1-0.8nm'
         header['unit-col-x'] = 'Watts/mw'
         header['col-y'] = 'observed_flux'
@@ -546,7 +624,148 @@ def readXRAY(filename, headonly=False, **kwargs):
         header['col-var2'] = 'observed_flux'
         header['col-var3'] = 'electron_correction'
         header['col-var4'] = 'electron_contamination'
-        stream1 = DataStream(header=header, ndarray=np.asarray([np.asarray(el) for el in array1],dtype=object))
-        stream2 = DataStream(header=header, ndarray=np.asarray([np.asarray(el) for el in array2],dtype=object))
+        stream1 = DataStream(header=header, ndarray=np.asarray([np.asarray(el) for el in array1], dtype=object))
+        stream2 = DataStream(header=header, ndarray=np.asarray([np.asarray(el) for el in array2], dtype=object))
 
-        return merge_streams(stream1,stream2)
+        return merge_streams(stream1, stream2)
+
+
+if __name__ == '__main__':
+    import subprocess
+
+    print()
+    print("----------------------------------------------------------")
+    print("TESTING: NOAA RTSW FORMAT LIBRARY")
+    print("THIS IS A TEST RUN OF THE NOAA RTSW LIBRARY (PLASMA & MAG).")
+    print("----------------------------------------------------------")
+    print()
+
+    errors = {}
+    successes = {}
+    testrun = 'NOAARTSWTEST'
+    t_start_test = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # Sample payloads matching https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json & rtsw_mag_1m.json
+    sample_wind = [
+        {
+            "time_tag": "2026-12-09T10:02:00",
+            "active": True,
+            "source": "DSCOVR",
+            "proton_speed": 435.2,
+            "proton_density": 4.8,
+            "proton_temperature": 98500.0
+        },
+        {
+            "time_tag": "2026-12-09T10:01:00",
+            "active": True,
+            "source": "DSCOVR",
+            "proton_speed": 431.0,
+            "proton_density": 5.1,
+            "proton_temperature": 96200.0
+        },
+        {
+            "time_tag": "2026-12-09T10:01:00",
+            "active": False,
+            "source": "ACE",
+            "proton_speed": 429.5,
+            "proton_density": 5.0,
+            "proton_temperature": 95000.0
+        }
+    ]
+
+    sample_mag = [
+        {
+            "time_tag": "2026-12-09T10:02:00",
+            "active": True,
+            "source": "DSCOVR",
+            "bt": 6.45,
+            "bx_gsm": -2.10,
+            "by_gsm": 4.80,
+            "bz_gsm": -3.75,
+            "lat_gsm": -35.5,
+            "lon_gsm": 113.6
+        },
+        {
+            "time_tag": "2026-12-09T10:01:00",
+            "active": True,
+            "source": "DSCOVR",
+            "bt": 6.20,
+            "bx_gsm": -1.95,
+            "by_gsm": 4.60,
+            "bz_gsm": -3.60,
+            "lat_gsm": -35.4,
+            "lon_gsm": 112.9
+        }
+    ]
+
+    try:
+        wind_file = os.path.join('/tmp', '{}_wind.json'.format(testrun))
+        mag_file = os.path.join('/tmp', '{}_mag.json'.format(testrun))
+
+        with open(wind_file, 'w', encoding='utf-8') as f:
+            json.dump(sample_wind, f)
+        with open(mag_file, 'w', encoding='utf-8') as f:
+            json.dump(sample_mag, f)
+
+        ts = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        if not isRTSW(wind_file) or not isRTSW(mag_file):
+            raise Exception("isRTSW failed to recognize RTSW JSON files")
+        if isXRAY(wind_file) or isNOAAACE(wind_file):
+            raise Exception("False positive in isXRAY or isNOAAACE for RTSW file")
+
+        wind_stream = readRTSW(wind_file)
+        mag_stream = readRTSW(mag_file)
+        combined_stream = merge_streams(mag_stream, wind_stream)
+        te = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        # Verify active filtering & chronological sorting (10:01 first, 10:02 second)
+        if len(wind_stream) != 2 or len(mag_stream) != 2:
+            raise Exception("Unexpected record count after active_only filtering")
+
+        idx_x = KEYLIST.index('x')
+        idx_z = KEYLIST.index('z')
+        idx_var1 = KEYLIST.index('var1')
+        idx_var2 = KEYLIST.index('var2')
+
+        if not np.isclose(combined_stream.ndarray[idx_x][0], -1.95):
+            raise Exception("Mag Bx chronological value mismatch")
+        if not np.isclose(combined_stream.ndarray[idx_z][1], -3.75):
+            raise Exception("Mag Bz chronological value mismatch")
+        if not np.isclose(combined_stream.ndarray[idx_var1][0], 5.1):
+            raise Exception("Plasma proton_density mismatch")
+        if not np.isclose(combined_stream.ndarray[idx_var2][1], 435.2):
+            raise Exception("Plasma proton_speed mismatch")
+
+        successes['NOAARTSW'] = (
+            "Version: {}, NOAARTSW (Mag + Plasma merge): {} s".format(
+                magpyversion, round((te - ts).total_seconds(), 5)
+            )
+        )
+    except Exception as excep:
+        errors['NOAARTSW'] = str(excep)
+        print(datetime.now(timezone.utc).replace(tzinfo=None), "--- ERROR in library NOAARTSW.")
+
+    t_end_test = datetime.now(timezone.utc).replace(tzinfo=None)
+    time_taken = t_end_test - t_start_test
+    print(datetime.now(timezone.utc).replace(tzinfo=None),
+          "- Stream testing completed in {} s. Results below.".format(time_taken.total_seconds()))
+
+    print()
+    print("----------------------------------------------------------")
+    del_test_files = 'rm -f {}*'.format(os.path.join('/tmp', testrun))
+    subprocess.call(del_test_files, shell=True)
+    for item in successes:
+        print("{} :     {}".format(item, successes.get(item)))
+    if not errors:
+        print("0 errors! Great! :)")
+    else:
+        print(len(errors), "errors were found in the following functions:")
+        print(" {}".format(list(errors.keys())))
+        print()
+        for item in errors:
+            print(item + " error string:")
+            print("    " + errors.get(item))
+    print()
+    print("Good-bye!")
+    print("----------------------------------------------------------")

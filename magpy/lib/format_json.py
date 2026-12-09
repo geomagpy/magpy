@@ -4,6 +4,8 @@ IAGA02 input filter
 Written by Roman Leonhardt June 2012
 - contains test, read and write function
 """
+
+# TODO this library is still faulty but seems not to be used - so skip for now - leon 2026-12-09
 from __future__ import print_function
 import json
 from matplotlib.dates import date2num
