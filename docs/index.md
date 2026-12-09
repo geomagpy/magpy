@@ -800,7 +800,9 @@ Please note: Beginning with version 2.0.4 MagPy's NOAA library supports the NOAA
         mag = read("https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json")
         plasma = read("https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json")
 
-A possible additional option for these imports is *active_only*, which is set to True on default. 
+A possible additional option for these imports is *active_only*, which is set to True on default. Combine the output by
+
+        solarwind = merge_streams(mag, plasma)
 
 X-ray data from GOES is supported to identify flare signatures: 
 
