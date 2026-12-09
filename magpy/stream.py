@@ -266,6 +266,7 @@ SUPPORTED_FORMATS = {
                 'GFZKP':['r', 'GeoForschungsZentrum KP-Index format'],
                 'PREDSTORM':['r','PREDSTORM space weather prediction data format'],
                 'CSV':['rw','comma-separated CSV data'],
+                'GIC':['r','semi-colon-separated CSV data without header'],
                 'IMAGCDF':['rw','Intermagnet CDF Format'],
                 'GFZCDF':['r', 'GFZ CDF variant'],
                 'PYCDF':['rw', 'MagPy CDF variant'],

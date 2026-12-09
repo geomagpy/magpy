@@ -86,6 +86,7 @@ from magpy.lib.format_neic import *
 from magpy.lib.format_rcs import *
 from magpy.lib.format_predstorm import *
 from magpy.lib.format_basiccsv import *
+from magpy.lib.format_gic import *
 
 from magpy.lib.format_imf import *
 try:
@@ -306,6 +307,9 @@ def isFormat(filename, format_type):
     elif (format_type == "CSV"): # Basic CSV data
         if (isCSV(filename)):
             return True
+    elif (format_type == "GIC"):  # Basic semi-colon separated data as used by GIC data sets in Austria
+        if (isGIC(filename)):
+            return True
     elif (format_type in ["PYNC", "AUTODIF","AUTODIFABS", "SERMUL", "SERSIN", "LATEX"]): # Not yet supported
         return False
     elif (format_type == "UNKOWN"): # Unkown
@@ -436,6 +440,8 @@ def readFormat(filename, format_type, headonly=False, **kwargs):
         return readPREDSTORM(filename, headonly, **kwargs)
     elif (format_type == "CSV"):
         return readCSV(filename, headonly, **kwargs)
+    elif (format_type == "GIC"):
+        return readGIC(filename, headonly, **kwargs)
     else:
         logger.info("No valid format found ({}). Returning empty stream.".format(format_type))
         return DataStream(empty,empty.header)

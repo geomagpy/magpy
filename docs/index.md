@@ -818,6 +818,12 @@ homepage of ISGI on how to obtain such TOKEN and available indices. Only the ISG
 
         am_data = read("http://isgi.unistra.fr/ws?user=TOKEN&index=am&format=json&StartTime=2015-08-01&EndTime=2015-08-31")
 
+#### 3.3.19 Semi-colon separated data sets without header
+
+Datasets for GIC analysis in Austria use a simple semi-colon separated format with varying amount of columns. As no header is provided the assignment of coloumn names and units can be done using the options *columnnames* and *columnunits*. Assumin that the date format in the first column is similar, such format can be used for various different data sources and imported by this library. 
+
+        gic_data = read("GIC07_20261122", columnname=["T","A","V"], columnunits=None, sensorname="GICAUT")
+
 ## 4. Figures
 
 In the following we will introduce plotting routines and some often used options. You will find many additional example
