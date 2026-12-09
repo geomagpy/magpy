@@ -791,7 +791,7 @@ exceeding magnitude 4.5 can be obtained as follows:
 Typically you will not treat the quake data set as timeseries but use this information as markers and signal identifiers.
 For this purpose you can convert the obtained time series into a flagging class as shown in section 6.5.
 
-#### 3.3.17 NOAA data: ACE, DSCOVR and GOES
+#### 3.3.17 NOAA data: RTSW, GOES as well as ACE and DSCOVR 
 
 A number of data sources from NASA and the NOAA National Geophysical Data Center related to space weather analysis by 
 the Space Weather  Prediction Center [SWPC](https://www.swpc.noaa.gov/products) are supported by MagPy. 
