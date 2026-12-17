@@ -1,4 +1,9 @@
-#!/usr/bin/env python2
+#!/usr/bin/env python3
+# REVIEW-HINWEIS: Code nutzt f-Strings (Python >= 3.6), daher python3 statt python2 im Shebang.
+#
+# Legende der Review-Kommentare:
+#   '# FIX (Review): ...'         -> Fehler gefunden und korrigiert (Original steht meist als Kommentar daneben)
+#   '# ###### FRAGE (Review) ...' -> unsicher, Code wurde NICHT veraendert, nur kommentiert
 # -*- coding: utf-8 -*-
 """
 Created on Wed May 22 11:56:39 2019
@@ -10,10 +15,14 @@ Freq. Filter
 Filters given equidistantly sampled series's "A" with sampling interval "dt"
 by frequency range selection.
 
+
+
+major recommendation changes by anthropic - opus 5.5 2026-12-11
 """
 
 import numpy as np
 import sys
+import math # FIX (Review): fuer math.isqrt in ArtExtendSpec
 #sys.stdout.flush()
 import scipy.signal as sg
 #import scipy.fftpack as fft # replaced cause it old and obsolet by scipy.fft
@@ -32,510 +41,651 @@ import matplotlib.pyplot as plt
 if( debug):
     print( 'pyplot imported as plt for debugging purposes')
 
+
+
+"""
+Felderweiterung (Field Augmentation) von Zeitreihen auf periodische 2**n-Laenge.
+ 
+@author: Niko Kompein, Idea by Ramon Egli
+Review-Ueberarbeitung: FRAGE-Stellen aufgeloest (Trendkorrektur auf b_avg,
+1-Argument-Zweig angeglichen), Kern als eigenstaendige Funktion herausgeloest.
+ 
+Verwendung
+----------
+Eigenstaendig:
+    from fieldaugment import field_augment
+    augt, augdata, i0, i1 = field_augment( tseries, aseries, axis = 1)
+    augt, augdata, i0, i1 = field_augment( aseries, axis = 1, dt = 0.5)
+ 
+Ueber die Klasse (Wrapper-Methode FIELDAUGMENT, ruft field_augment auf):
+    obj.FIELDAUGMENT( tseries, aseries)
+    obj.FIELDAUGMENT( aseries)          # tseries = arange( N)* self.dt
+    benoetigt self.axis, optional self.debug und self.dt;
+    setzt u.a. self.augt, self.augdata, self.orgStartInd, self.orgEndInd
+ 
+Prinzip
+-------
+1. Spiegeln:  [ a reversed | a | a reversed ]  (Laenge 3N - 2), damit an den
+   Uebergaengen zur Originalreihe keine Spruenge entstehen.
+2. Mittigen Ausschnitt der Laenge pow2len = 2**ceil( log2( 1.5 N)) schneiden
+   (hoechstens 3N - 2).
+3. b_avg = Mittel aus b(0) und b(L) (Werte an den Raendern des Ausschnitts).
+   Lineare Trendkorrektur in den Erweiterungsstuecken so, dass
+       b(0) -> b_avg  und  b(L) -> b_avg,
+   die Originalreihe a aber unveraendert bleibt (Ankerpunkte = erster/letzter
+   Originalwert, dort Korrektur 0).
+4. Optional: halbes Parzen-Fenster auf die Abweichung von b_avg in den
+   Erweiterungsstuecken (Gewicht 1 am Original, ~0 am Rand). b(0) = b(L) = b_avg
+   bleibt exakt erhalten, zusaetzlich laufen 1. und 2. Ableitung an den Raendern
+   gegen 0 -> glatter periodischer Uebergang, kein Leakage durch den Rand.
+ 
+Index-Konvention
+----------------
+orgStartInd ... Index des ersten Originalwerts im erweiterten Feld
+orgEndInd   ... EXKLUSIV, d.h. augdata[ orgStartInd:orgEndInd] == aseries
+                (entlang der Zeitachse), orgEndInd - orgStartInd == N
+"""
+import warnings
+ 
+import numpy as np
+ 
+try:  # scipy >= 1.1
+    from scipy.signal.windows import parzen
+except ImportError:  # sehr alte scipy-Versionen
+    from scipy.signal import parzen
+ 
+ 
+def _pow2_length( length):
+    """Laenge 2**n >= 1.5 N, aber hoechstens 3N - 2 (Laenge der Spiegelreihe)."""
+    three_length = 3* length - 2
+    cutlen = int( 1.5* length)
+    pow2len = 1
+    while( pow2len < cutlen):
+        pow2len *= 2
+    while( pow2len > three_length):
+        pow2len //= 2
+    return pow2len
+ 
+ 
+def field_augment( *args, axis = 1, dt = None, use_taper = True, debug = False,
+                   return_info = False):
+    """
+    Erweitert eine oder mehrere Zeitreihen kuenstlich zu einer periodischen
+    Reihe der Laenge 2**n.
+ 
+    Parameter
+    ---------
+    *args       ... ( tseries, aseries) oder ( aseries,)
+                    tseries: 1D-Zeitachse der Laenge N (aequidistant)
+                    aseries: 1D (N,) oder 2D; Zeit entlang 'axis'
+                    Ohne tseries wird tseries = arange( N)* dt erzeugt
+                    (dt = 1.0, falls nicht angegeben).
+    axis        ... Zeitachse von aseries (0 oder 1). Bei 1D-Eingabe ohne Bedeutung
+                    fuer das Ergebnis (1D rein -> 1D raus).
+    dt          ... Abtastintervall, nur genutzt wenn tseries fehlt.
+    use_taper   ... Parzen-Glaettung der Erweiterungsstuecke um b_avg.
+    debug       ... Diagnoseausgaben (und Plot, falls matplotlib vorhanden).
+    return_info ... zusaetzlich dict mit dt, b_avg, pow2len, weights zurueckgeben.
+ 
+    Rueckgabe
+    ---------
+    atseries, aaseries, orgStartInd, orgEndInd [, info]
+        aaseries hat dieselbe Orientierung (bzw. 1D) wie aseries.
+    """
+    ###
+    # ARGUMENTE
+    ###
+    if( len( args) == 2):
+        tseries, aseries = args
+    elif( len( args) == 1):
+        tseries, aseries = None, args[0]
+    else:
+        raise TypeError( 'field_augment erwartet ( tseries, aseries) oder ( aseries,), '
+                         'erhalten: {} Argumente'.format( len( args)))
+    if( axis not in ( 0, 1)):
+        raise ValueError( 'axis muss 0 oder 1 sein, erhalten: {}'.format( axis))
+ 
+    aseries = np.asarray( aseries)
+    is_one_dim = ( aseries.ndim == 1)
+    if( is_one_dim):
+        aseries = aseries[np.newaxis, :] if axis == 1 else aseries[:, np.newaxis]
+    elif( aseries.ndim != 2):
+        raise ValueError( 'aseries muss 1D oder 2D sein, ndim = {}'.format( aseries.ndim))
+ 
+    # intern immer: Zeilen = Reihen, Spalten = Zeit
+    work = aseries if axis == 1 else aseries.T
+    if( not ( np.issubdtype( work.dtype, np.floating) or np.iscomplexobj( work))):
+        work = work.astype( np.float64)  # int-Daten -> In-place-Operationen moeglich
+    n_series, length = work.shape
+    if( length < 2):
+        raise ValueError( 'Zeitreihe braucht mindestens 2 Werte, erhalten: {}'.format( length))
+ 
+    if( tseries is None):
+        step = 1.0 if dt is None else float( dt)
+        tseries = np.arange( length)* step
+    else:
+        tseries = np.asarray( tseries, dtype = np.float64).ravel()
+        if( tseries.size != length):
+            raise ValueError( 'Laenge von tseries ({}) passt nicht zur Zeitachse von '
+                              'aseries ({})'.format( tseries.size, length))
+    dt_ = ( tseries[-1] - tseries[0])/ float( length - 1)
+ 
+    ###
+    # SPIEGELN (3N - 2) UND MITTIG AUF 2**n SCHNEIDEN
+    ###
+    arev = work[:, ::-1]
+    three_aseries = np.hstack( ( arev, work[:, 1:], arev[:, 1:]))
+    three_length = three_aseries.shape[1]                      # == 3N - 2
+    # Originalreihe beginnt in three_aseries bei Index length - 1
+    three_t = tseries[0] + ( np.arange( three_length) - ( length - 1))* dt_
+ 
+    pow2len = _pow2_length( length)
+    remlen = three_length - pow2len
+    first = remlen // 2
+ 
+    aaseries = three_aseries[:, first:first + pow2len].copy()
+    atseries = three_t[first:first + pow2len]
+    orgStartInd = length - 1 - first
+    orgEndInd = orgStartInd + length                           # exklusiv
+    last_org = orgEndInd - 1                                   # letzter Originalwert
+ 
+    n_ext_start = orgStartInd                                  # Samples vor dem Original
+    n_ext_end = pow2len - orgEndInd                            # Samples nach dem Original
+    if( n_ext_start == 0 or n_ext_end == 0):
+        warnings.warn( 'field_augment: N = {} ist zu kurz fuer eine beidseitige '
+                       'Erweiterung (vorne {}, hinten {} Samples). Die Seite ohne '
+                       'Erweiterung erreicht b_avg nicht.'.format( length, n_ext_start, n_ext_end))
+ 
+    ###
+    # ZIELWERT b_avg UND LINEARE TRENDKORREKTUR
+    #   vorne : Gerade von ( b(0) - b_avg) bei Index 0 auf 0 bei orgStartInd
+    #   hinten: Gerade von 0 bei last_org auf ( b(L) - b_avg) bei Index L
+    #   -> b(0) = b(L) = b_avg, Originalwerte unveraendert
+    ###
+    b0 = aaseries[:, 0].copy()
+    bL = aaseries[:, -1].copy()
+    b_avg = np.nanmean( np.vstack( ( b0, bL)), axis = 0)       # (n_series,)
+ 
+    if( n_ext_start > 0):
+        ramp = np.linspace( 1.0, 0.0, n_ext_start + 1)         # 1 bei Index 0, 0 bei orgStartInd
+        aaseries[:, :orgStartInd + 1] -= ( b0 - b_avg)[:, np.newaxis]* ramp
+    if( n_ext_end > 0):
+        ramp = np.linspace( 0.0, 1.0, n_ext_end + 1)           # 0 bei last_org, 1 bei Index L
+        aaseries[:, last_org:] -= ( bL - b_avg)[:, np.newaxis]* ramp
+ 
+    ###
+    # TAPER UM b_avg (halbe Parzen-Fenster, Gewicht 1 an den Ankerpunkten)
+    ###
+    if( use_taper):
+        if( n_ext_start > 0):
+            n_b = n_ext_start + 1
+            w = parzen( 2* n_b - 1)[:n_b]                      # steigend, w[-1] == 1
+            seg = aaseries[:, :n_b]
+            aaseries[:, :n_b] = b_avg[:, np.newaxis] + ( seg - b_avg[:, np.newaxis])* w
+        if( n_ext_end > 0):
+            n_e = n_ext_end + 1
+            w = parzen( 2* n_e - 1)[n_e - 1:]                  # fallend, w[0] == 1
+            seg = aaseries[:, last_org:]
+            aaseries[:, last_org:] = b_avg[:, np.newaxis] + ( seg - b_avg[:, np.newaxis])* w
+        # Rand exakt setzen (Parzen-Randwert ist ~1e-9, nicht exakt 0)
+        if( n_ext_start > 0):
+            aaseries[:, 0] = b_avg
+        if( n_ext_end > 0):
+            aaseries[:, -1] = b_avg
+ 
+    # FIX (Review 4): Leistungsgewichte fuer die Dichte-Skalierung
+    #   Amplitudengewicht des stochastischen Anteils: 1 im Original, die
+    #   halben Parzen-Fenster in den Erweiterungen (ohne use_taper: 1 ueberall).
+    #   WindowScale = sqrt( mean( power_weights**2)) ( FFT) bzw. mit den
+    #   DPSS-Tapern gewichtet ( Slepian). Die lineare Trendkorrektur ist
+    #   deterministisch (nur tiefste Frequenzen) und bleibt unberuecksichtigt.
+    power_weights = np.ones( pow2len)
+    if( use_taper):
+        if( n_ext_start > 0):
+            power_weights[:n_ext_start] = parzen( 2* ( n_ext_start + 1) - 1)[:n_ext_start]
+        if( n_ext_end > 0):
+            power_weights[pow2len - n_ext_end:] = parzen( 2* ( n_ext_end + 1) - 1)[n_ext_end + 1:]
+
+    # lineares Gewicht (vormals self.taper), Laenge exakt pow2len
+    weights = np.hstack( ( np.linspace( 0.0, 1.0, n_ext_start, endpoint = False),
+                           np.ones( length),
+                           np.linspace( 1.0, 0.0, n_ext_end + 1)[1:]))
+ 
+    if( debug):
+        print( 'N = {}, pow2len = {}, three_length = {}'.format( length, pow2len, three_length))
+        print( 'orgStartInd = {}, orgEndInd (exkl.) = {}'.format( orgStartInd, orgEndInd))
+        print( 'Erweiterung vorne/hinten: {}/{}'.format( n_ext_start, n_ext_end))
+        print( 'dt = {}, b_avg = {}'.format( dt_, b_avg))
+        try:
+            import matplotlib.pyplot as plt
+            plt.plot( atseries, np.real( aaseries[0]), 'r', label = 'erweitert')
+            plt.plot( tseries, np.real( work[0]), 'g--', label = 'original')
+            plt.axhline( np.real( b_avg[0]), color = 'k', lw = 0.5, label = 'b_avg')
+            plt.legend()
+            plt.show()
+        except ImportError:
+            pass
+ 
+    ###
+    # RUECK IN EINGANGSORIENTIERUNG
+    ###
+    if( is_one_dim):
+        aaseries = aaseries.ravel()
+    elif( axis == 0):
+        aaseries = aaseries.T
+ 
+    if( return_info):
+        info = { 'dt': dt_, 'b_avg': b_avg, 'pow2len': pow2len, 'weights': weights,
+                 'power_weights': power_weights,
+                 'n_series': n_series,
+                 'n_ext_start': n_ext_start, 'n_ext_end': n_ext_end}
+        return atseries, aaseries, orgStartInd, orgEndInd, info
+    return atseries, aaseries, orgStartInd, orgEndInd
+
+
+
 class FrqFilter:
     """
-    
-    FrqFilter, V1.8
-    
-    
-    -- Added a subfunction self.__SlepProd__( self.NumOfSlep, self.data) to derive
-    the slepian tapered spectra for self.fdataMag
-    
-    -- Added a subfunction self.EigWeigh( ...) to derive the weights for an
-    iterative approach to derive the optimal amount of slepian taper windows
-    according to "Thomson’s Multitaper Method Revisited Santhosh Karnik, 
-    Justin Romberg, Mark A. Davenport arXiv:2103.11586v1 [eess.SP] 22 Mar 2021
-    March 23, 2021"
-    
-    -- Added a subfunction self.EigSpec( ...) to derive the weights for an
-    iterative approach to derive the optimal amount of slepian taper windows
-    according to "Thomson’s Multitaper Method Revisited Santhosh Karnik, 
-    Justin Romberg, Mark A. Davenport arXiv:2103.11586v1 [eess.SP] 22 Mar 2021
-    March 23, 2021"
-    
-    -- Added a subfunction self.ThomsonMultitaperAdj( ...) to derive the weights 
-    for an iterative approach to derive the optimal amount of slepian taper windows
-    according to "Thomson’s Multitaper Method Revisited Santhosh Karnik, 
-    Justin Romberg, Mark A. Davenport arXiv:2103.11586v1 [eess.SP] 22 Mar 2021
-    March 23, 2021" calling functions self.EigSpec and self.EigWeigh
-    
-    -- corrected some scaling error in the slepian taper averaging method due
-    to wrong usage of Amplitude power spectral density to average instead of correctly
-    using power spectral density and take the square-root of that values.
-    Also missed the scaling of PSD (power spectral density) by 
-    self.slepScale = 2.0* self.fnyq/ np.pi
-    
-    added a PCARotate for frequency spectrum in order
-    to find harmonics in a spectrum an trying to remove it by PCA rotation. Use
-    parameter RemoveSubHarm = True to activate it.
-    
-    
-    
-    
-    FrqFilter, V1.7
-    
-    
-    Corrected some errors in the selection of Despike for axis == 0 and 
-    axis == 1 as well as added a selection subroutine to select all samples
-    which happen to be minima or maxima, regardless of amplitude.
-    Changed the Despike routine to derive a despiked timeseries from which a
-    lower and upper bound is derived along the individual samples based on the
-    inner quartile range by q3, q1 = np.percentile( DiffData, self.percvals) where
-    self.percvals is a set bound with a list defined as self.percvals = [75,25]...
-    
-    
-    ...
-    FrqFilter, V1.5
-    
-    
-    Implemented lbub-filter type ( lower boundary upper boundary filter
-    with exponential decay on both sides defineable through lower bound frq lb
-    , upper bound frq ub and damping decrement de). Frequencies and Periods are
-    supported but have to mentioned by PeriodAxis = True in the calling process
-    .
-    
-    Implemented field-augmentation on both axis ... error was present for 
-    augmentation on axis == 1
-    
-    Implemented Despike for axis == 0 and axis == 1 as well as 
-    __MySlepianApproach__ which now also supports axis == 1
-    
-    
-    ...
-    FrqFilter, V1.4
-    
-    
-    Preparation for GitHub upload
-    Change from scale = self.fmin to scale = np.sqrt( self.fmin* self.dt**2.0)
-    init scale as self.AmplitudeScale
-    on 13.10.2022.
-    
-    
-    Correct linear interpolation inaccuracy by replacing
-    
-    self.t = np.arange( 0, self.len* self.dt, self.dt)
-    
-    with self.t = np.arange( 0, self.len)* self.dt
-    
-    ...
-    FrqFilter, V1.3
-    
-    
-    Corrected a scaling bug for the absolute valus of the spectra ...
-    
-    Change from scale = self.fmin to scale = np.sqrt( self.fmin* self.dt**2.0)
-    on 16.2.2022.
-    
-    ...
-    FrqFilter, V1.2
-    
-    
-    Reading 2D numpy.ndarray of "data" with equidistantly sampled timestamps in
-    zerotime format and derives FFT of "data" ( "fdata"). Maybe some 
-    sophisticated field-augmentation to suppress leakaging by using option 
-    aug = True is applied. Anyway, aliasing may still be present in the "data".
-    
-    Suppression of leakage is based on an idea by Ramon Egli, ZAMG-Austria.
-    
-    
-    
-    Addtional an average noise level for spectra can be calculated using
-    GetNoiseLevel() and the filtered spectra as well as the filtered timeseries'
-    using frqfilter()
-    
-    ...
-    
-    Attributes
-    ----------
-    
-    keywords:
-        data:
-            numpy.ndarray
-            A numpy ndarray with A.ndim<=2
-            
-            
-            
-        axis:
-            int
-            Axis for fft calculation. Has to be [ 0 | 1] for ndim==2 and can be
-            neglected for ndim==1  --- under construction --- only axis = 0
-            valid so far
-            
-            
-            
-        dt:
-            float
-            nominal sampling of series "A"
-            
-            
-            
-        {Optional:
-        PeriodAxis:
-            Bool Value
-            True:
-                Periods instead of frequency values are returned for "faxis"
-            False:
-                Frequency values are returned for "faxis" [default]
-            
-            
-            
-        aug:
-            Bool-Value
-            True:
-                Sofisticated field augmentation is applied before FFT 
-                calcluation. The timeseries' a(t) with length N are mirrored at
-                the start and end. By doing so the original timeseries is 
-                augmented to M = 3*N. Cutting out the central part with length
-                L = 2**n > N one gets timeseries' b(t). From the new start and 
-                end points from b(t) the average values b_avg of b(0) and b(L) 
-                are derived. From a(0) to b(0) there is a detrend applied to 
-                change b(0) to b_avg whereas a(0) remains the same. From a(N) 
-                to b(L) there is a detrend applied to change b(L) to b_avg 
-                whereas a(N) remains the same. Finally for both timeranges b(0)
-                to a(0) and a(N) to b(L) the first and second half of a parzen 
-                window is applied respectively. TAKE CARE: input data should be
-                WITHOUT offset, otherwise unwanted effects may occur.
-                
-            False:
-                Standard FFT zero padding is used to get 
-                np.mod( np.shape( data), 2) == 0
-            
-            
-            
-        lbub | exp:
-            lbub:
-                Lower boundary and upper boundary frequency will be 
-                given as tuple ( lb, ub, de) with damping decrement de.
-                damping decrement is influencing the slope at the edges of
-                the window. The slope is derived as explained in "exp"
-                option ( see below). Decreasing and increasing slopes are
-                derived through that functions. Between lb and ub the value
-                of the window function is 1.0.
-            exp:
-                Center frequency and damping decremnt will be given 
-                for a doublesided exponential filter function with 
-                tuple of center frequency and damping 
-                decrement ( ce, de). de influences the exponential filter
-                as follows
-                window:
-                    D = np.exp( de)
-                    tauval = float( N)/2.0 * 8.69/ D
-                    from:
-                        https://en.wikipedia.org/wiki/Window_function
-                        from Exponential or Poisson window
-                    N...length of window
-                    tau...damping decrement in dB
-                    center...index of maxval of window
-                    window = scipy.signal.exponential(
-                            N, center = self.ctrind, tau = tauval
-                            , sym = False)
-                    
-                    
-                    
-        kind: {has to be specified when lbub or cede option is used}
-            block:
-                Blocking frequency range between lb and ub or inside 
-                the doublesided expontential filter with inverse 
-                effect of damping decrement de. Filter window calculates by
-                window = "window of some type"
-                window = 1.0 - window
-            pass:
-                Passing frequency range between lb and ub or inside the
-                doublesided expontential filter with damping 
-                decrement de.
-                
-                
-                
-        despike:
-            boolean value
-            activate despiking before field augmentation, default is
-            "False". Can be called separately too by:
-                FrqCont = FrqFilter( data = data, axis = myaxis, dt = dt, 
-                                    rplval = 'linear', lvl = mylvl, 
-                                    despike = True, despikeperc = 0.01, 
-                                    percvals = [75, 25])
-                despikedData, chgind = FrqCont.DeSpike()
-            whereas:
-                despikedData:   ... despiked ndarray
-                chgind:         ... indices of changed samples per column/
-                                    row
-            Options keywords:
-                rplval:...type of replacement as string or float:
-                    'mean', 'linear', 'cubic', float(arg)
-                    mean:
-                        replaces datasample to be replaced with weighted mean 
-                        of nearest good samples
-                    linear:
-                        scipy.interpolate.interp1d 'linear' interpolation with
-                        'bound_errors'=False is used to replace datasamples
-                    cubic:
-                        scipy.interpolate.interp1d 'cubic' interpolation with
-                        'bound_errors'=False is used to replace datasamples
-                        
-                        
-                        
-            despikeperc:
-                float
-                Define up to which percentage a timeseries will be 
-                despiked. Values between 0.0 and 1.0 are allowed.
-                0.0 means no value will be despiked...equivalent with
-                despike = False
-                1.0 all found spikes according which are bigger than 
-                defined "lvl" will be replaced by method "rplval".
-            lvl:
-                a list of values of per component defined levels to be 
-                exceeded that sample will be marked as bad sample and 
-                therefore be replaced by rplval
-            percvals:
-                two element list of percentage values for the bounds of 
-                the inner quartile range to be derived from the first 
-                derivative of self.data by using those element which 
-                are obviously maxima or minima (badind) with 
-                q3, q1 = np.percentile( DiffData[badind], self.percvals)
-                default is self.percvals = [75, 25]
-                .
-                Therefore first percentage value needs to be higher than 
-                last.
-        }
-        
-        
-        
-    posind:
-        Integer array
-        Indices of elements with positive frequencies bigger or equal than 
-        fmin. If PeriodAxis == True than indices of elements with positive 
-        periods bigger or equal than 1.0/fnyq (Nyquist-frequency) are returned
-        
-        
-        
-    negind:
-        Integer array
-        Indices of elements with negative frequencies smaller or equal than 
-        -fmin. If PeriodAxis == True than indices of elements with negative 
-        periods smaller or equal than -1.0/fnyq (Nyquist-frequency) are 
-        returned.
-        
-        
-        
-    fmin:
-        Float value
-        Smallest positive frequency for used sampling-rate and length of 
-        timeseries
-        
-        
-        
-    fnyq:
-        Float value
-        Biggest positive frequency according to Nyquist frequency 
-        (fnyq = 1.0/ 2.0/ dt)
-    
-    
-    
-    Methods
-    -------
-        
-        fdata():
-            Derives the FFT for "data" and returns "fdata". Magnitudes are
-            scaled by np.sqrt( fmin).
-        
-        
-        
-        FIELDAUGMENT( zerotime, data):
-            zerotime:
-                numpy.ndarray of timestamps
-                
-                
-                
-            data:
-                numpy.ndarray (max 2D) of datavalues with N, M = np.shape(data)
-            Calculates an artificial field augmented/ field extended timeseries
-            which is shorter than 3* maxdim 
-            ( maxdim = np.max( [N, M], axis = self.axis)). 
-            Augmented length is equal to augleng:
-                int( power(2.0, np.log2( np.float(np.ceil( 1.5*maxdim)))))
-        
-        
-        
-        fdataMag():
-            Derives the magnitude of FFT for "data" and returns slepian 
-            windowed "fdataMag". Maybe removes noise in spectrum a bit. 
-            values are derived using self.__slepProd__
-        
-        
-        
-        fdataAng():
-            Derives the angles of FFT for "data" and returns slepian
-            windowed "fdataAng". Maybe removes noise in spectrum a bit. 
-            Contains only angle values [-np.pi, np.pi]. No magnitude 
-            information.
-        
-        
-        
-        AnaSig(data = Data, dt = dt, axis = axis):
-            Derives the analytical-signals ( complex values for each 
-            timeseries) of the given timeseries' using scipy.signal.hilbert
-            and self.FIELDAUGMENTATION. !!! Currently only supports calculation
-            along axis = 1. !!!
-        
-        
-        
-        frqfilter():
-            Derives the filtered spectrum as well as the filtered timeseries
-            and returns the filtered "faxis", "fdata", "filter" and "filtdata".
-            faxis, fdata both are having the appropriate length/ shape
-            according to FFT rules. filter on the contrary can be different in
-            length if field augmentation is True. filtdata is the filtered 
-            data with the same length as the original data used.
-        
-        
-        PCARotate( 'a real value time series'):
-            Derives the 2-dim Hankel matrix of a 1-dim complex valued numpy 
-            array and computes the singular value decomposition of that Hankel
-            matrix in order to derive the most prominent eigenvalues/ vectors
-            of it. By doing so it filters to the most prominent eigenvalues and
-            therefore removes harmonics up to some point in the spectrum. Works
-            good in combination with fdataMag(). For 2-dim arrays it computes
-            the harmonics filtered spectrum per column/ row depending on 
-            self.axis and re-transforms back to the original shape of the 
-            input array. To be activated by RemoveSubHarm = True
-        
-        
-        
-        GetNoiseLevel(OPTIONAL:{data = fdata,  perc = perc}):
-            Derives a float value representing the average noise lvl according 
-            to parameter "perc"(entage) of "data" series length. Default value
-            is 0.05 for 5% of length of dataseries beeing put into the
-            processing. Without parameters it calculates average noise level
-            for the whole dataset in "data" using a slepian windowed FFT
-            magnitude spectrum approach.
-        
-        DeSpike(OPTIONAL:{data = fdata,  lvl = lvl}):
-            Removes spikes Nans and Infs from data along axis according to
-            exceeding of lvl
-    
-    
-    
-    Returns
-    -------
-        
-        faxis: 
-            numpy.array
-            Array of axis values for given datetime.objects. Can be returned as
-            frequency or period values. In case of period values the ordering
-            of the values in fdata/ fdataMag/ fdataAng are reversed according
-            to ascending faxis values
-        
-        fdata:
-            numpy.array
-            Array of complex-spectrum-datavalues equidistantly spaced for 
-            every column in "sensortype"-data
-        
-        fdataMag:
-            numpy.array
-            Array of magnitude-values equidistantly spaced for every column 
-            in "sensortype"-data weighed with slepian windows
-        
-        fdataAng:
-            numpy.array
-            Array of angle-values( [-np.pi, np.pi]) equidistantly spaced for 
-            every column in "sensortype"-data weighed with slepian windows
-        
-        AnaSig:  --- under construction ---
-            numpy.arrays
-            Two arrays ( MagAnaSig, PhAnaSig) containing the 
-            analytical-signal's magnitudes and phase-angles
-        
-        filter:
-            numpy.array
-            Array of window for filtering for twosided FFT (neg. and pos. 
-            frequencies)
-        
-        filtdata:
-            numpy.array
-            Array of filtered timeseries'
-        
-        GetNoiseLevel:
-            float
-            Float value representing the average noise level
-        
-        DeSpike:
-            numpy.array
-            Returns a numpy array of those samples given. Samples exceeding
-            a given noise level above or below a filtered timeseries of the
-            original are dropped and replaced according to rplval
-        
-    
-    
-    Examples
-    -------
-        
-        from frqfilter import FrqFilter
-        
-        FrqCont = FrqFilter(data = data, axis = 0, 
-                            dt = 10.0, aug = True)
-        
-        faxis, fdata = FrqCont.fdata()
-        
-        
-        
-        FrqCont = FrqFilter(data = data, axis = 0, 
-                            dt = dt, PeriodAxis = False, aug = True)
-        
-        faxis, fdata = FrqCont.fdataMag()
-        
-        
-        
-        FrqCont = FrqFilter(data = data, PeriodAxis = True
-                            , aug = False)
-        
-        faxis, fdata = FrqCont.fdataAng()
-        
-        
-        
-        FrqCont = FrqFilter(data = data, axis = 0, 
-                            dt = 10.0, aug = True, 
-                            lbub = ( lb, ub, de), kind = 'pass', 
-                            rplval = 'linear')
-        
-        faxis, fdata, filter, filtdata = FrqCont.frqfilter()
-        
-        
-        
-        FrqCont = FrqFilter(data = data, axis = 0, 
-                            dt = 10.0, aug = True, 
-                            exp = ( ce, de), kind = 'block', 
-                            rplval = 'linear')
-        
-        faxis, fdata, filter, filtdata = FrqCont.frqfilter()
-        
-        
-        
-        NoiseLvl = FrqCont.GetNoiseLevel(data = fdata, perc = 0.03)
-        
-        
-        
-        FrqCont = FrqFilter( data = data, axis = myaxis, dt = dt, 
-                            rplval = 'linear', lvl = mylvl, despike = True, 
-                            despikeperc = 0.01, percvals = [75, 25])
-        
-        despikedData, chgind = FrqCont.DeSpike()
-        
-        
-        
-        FrqCont = FrqFilter( data = data, axis = myaxis, dt = dt)
-        
-        MagAnaSig, PhAnaSig = FrqCont.AnaSig()
-        
-        
-        
-        FrqCont = FrqFilter(data = data, axis = 0, 
-                            dt = dt, PeriodAxis = False, aug = True,
-                            RemoveSubHarm = True)
-        
-        faxis, fdata = FrqCont.fdataMag()
-    
-    
-    
+    FrqFilter, V2.0
+    ===============
+
+    Spektralanalyse und Frequenzfilterung aequidistant abgetasteter
+    Zeitreihen (entwickelt fuer geomagnetische Daten, allgemein verwendbar).
+    Spektren werden als zweiseitige Amplitudendichte in A/sqrt( Hz) in
+    fftshift-Anordnung geliefert (A = Einheit der Daten, z.B. nT).
+    Literatur: siehe Abschnitt LITERATUR am Ende, Verweise als [n].
+
+
+    AENDERUNGEN V2.0 (Review 2026-12, anthropic opus 5.5)
+    -------------------------------------------------------
+    Skalierung und Transformation
+    -- Dichte-Skalierung einheitlich: AmplitudeScale = sqrt( fmin* dt**2)/
+       WindowScale; WindowScale = sqrt( mean( w**2)) (Hann ohne aug) bzw. aus
+       den Leistungsgewichten der Augmentation ( self.AugPowerWeights) [1].
+       Pruefung mit weissem Rauschen (Soll 1.00): FFT und Slepian 0.99-1.01
+       auf dem jeweiligen Raster (nach Interpolation auf das Originalraster
+       bei aug: einzelne FFT ~0.95, Varianzverlust der Interpolation).
+    -- Inverse FFT korrekt: ifft( ifftshift( filtfdata))/ AmplitudeScale,
+       Division durch das Hann-Fenster mit Untergrenze winfloor, ungueltige
+       Randbereiche in self.filtvalid markiert; reelle Daten -> reelle Reihe.
+    -- Mittelwert wird vor der FFT entfernt und in jeder Ausgabe-Zeitreihe
+       wieder addiert; exakter Ausschnitt statt Interpolation in __Ret2OldLen__.
+    -- __faxis__: Versatz +fmin aller f >= 0 entfernt (7.000 Hz erschien
+       bei 7.033 Hz). Neu: self.fraxis (immer Hz), self.dcind; posind/negind
+       nur f > 0 bzw. f < 0; bei PeriodAxis ist der DC-Bin inf.
+    -- Namenskollision Methode/Attribut behoben: Spektren liegen in
+       self.fdataFFT und self.fdataSlep (vorher self.fdata/ self.fdataMag,
+       die die Methoden fdata()/ fdataMag() nach dem ersten Aufruf
+       ueberdeckten). Wiederholte Aufrufe sind jetzt moeglich.
+    Multitaper
+    -- DPSS-Taper korrekt normiert (mean( v**2) = 1), NW = W (vorher 2 NW),
+       eigenwertgewichtetes Mittel der Leistungen statt Median [2, 3, 4].
+       self.slepScale entfaellt.
+    -- Neu: __SlepGainToFFT__ uebertraegt einen Filter vom Slepian-Spektrum
+       auf das FFT-Spektrum (relatives eps, auch fuer Daten in Tesla).
+    -- Neu: SimsSlepian (Taper-Kreuzspektren je Komponente, ueber
+       Zeitintervalle gemittelt; Kohaerenz als Tondetektor) [3, 5, 6, 7].
+    -- Entfernt: fdataAng/ __MySlepianApproachAng__ (systematische Fehler).
+    Filter
+    -- lbub/exp-Fenster auf der echten |f|-Achse, symmetrisch fuer positive
+       und negative Frequenzen; Grenzen bei PeriodAxis als Perioden.
+    -- GetNoiseLevel: Anteil perc der hoechsten positiven Frequenzen,
+       'mean' oder 'median' mit chi^2-Korrektur [3].
+    Oberwellen
+    -- Neu: SSAFilterSpec (Peaks auf die Grundwelle reduzieren, Oberwellen
+       auf den Untergrund mit Zufallsphase) [8, 9, 10]. RemoveSubHarm nutzt
+       jetzt SSAFilterSpec statt PCARotate (PCARotate mit -80 dB aenderte
+       die Reihe praktisch nicht).
+    DeSpike
+    -- Kandidaten ueber den modifizierten Z-Score der 2. Differenz [11];
+       ersetzt wird NUR, wenn ein Kandidat mehr als lvl von der Hilfsreihe
+       abweicht. Default lvl = 3* 1.4826* MAD( diff( data)) [12].
+       Vorher wurden mit Defaults ~17 % aller Samples ersetzt.
+    -- rplval: 'nearest', 'zero', 'previous', 'next' entfernt (Warnung,
+       'linear' wird verwendet); unbekannte Werte -> Fehler.
+    -- DSpike() neu: DeSpike der mittelwertfreien Reihe ohne Seiteneffekt,
+       1D-Eingabe ergibt 1D-Ausgabe.
+    Sonstiges
+    -- field_augment als eigenstaendige Funktion; liefert power_weights.
+    -- 1D-Daten mit axis = 1 -> Abbruch mit MyException.
+    -- AnaSig fuer axis = 0 und 1, mit und ohne aug.
+
+
+    VERSIONSGESCHICHTE (kurz)
+    -------------------------
+    V1.8  Multitaper mit dynamischer Taperzahl [4]; PCARotate (in V2.0
+          durch SSAFilterSpec ersetzt).
+    V1.7  DeSpike fuer axis 0 und 1, Kandidaten aus Minima/ Maxima
+          (in V2.0 durch Z-Score + Schwellwert ersetzt).
+    V1.5  lbub-Filter; Field Augmentation fuer beide Achsen.
+    V1.4  AmplitudeScale = sqrt( fmin* dt**2); t = arange( N)* dt.
+    V1.2  Erste Fassung: FFT, Field Augmentation (Idee R. Egli, ZAMG),
+          GetNoiseLevel, frqfilter.
+
+
+    KONSTRUKTOR
+    -----------
+    FrqFilter( data, axis = 0, dt = 1.0, **optionen)
+
+    data         numpy.ndarray, 1D oder 2D, aequidistant abgetastet, ohne NaN
+                 (NaN/inf vorher mit DeSpike/ DSpike ersetzen).
+    axis         Zeitachse: 0 -> data.shape = ( N, ncomp), 1 -> ( ncomp, N).
+                 1D-Daten nur mit axis = 0 (sonst MyException).
+    dt           Abtastintervall in s (Default 1.0).
+    Optionen:
+    aug          True: Field Augmentation vor der FFT (siehe field_augment),
+                 kein Zeitfenster. False (Default): Hann-Fenster [13].
+    PeriodAxis   True: faxis in Perioden (1/ f), lbub/exp-Grenzen ebenfalls
+                 als Perioden. Default False.
+    lbub         ( lb, ub, de): Bandfilter zwischen lb und ub.
+    exp          ( ce, de): doppelseitiges Exponentialfenster um +-ce.
+                 de = Steilheit: das Fenster faellt um D = exp( de) dB ueber
+                 die Haelfte der positiven Bins [13]. de ~ 1 filtert kaum,
+                 de ~ 8-10 ist ein harter Filter.
+    kind         'pass' | 'block' (zusammen mit lbub oder exp).
+    NumOfSlep    Anzahl Slepian-Taper fuer fdataMag (Default 5).
+    DynSlep      True: Taperzahl adaptiv bestimmen [4].
+    RemoveSubHarm True: Oberwellen vor fdata()/ fdataMag() mit SSAFilterSpec
+                 entfernen.
+    despike      True: DeSpike vor der FFT. Dazu:
+      rplval     'mean' (Default, gewichtetes Mittel der Nachbarn),
+                 'linear' | 'slinear' | 'quadratic' | 'cubic' (interp1d [14]),
+                 'nan' oder eine Zahl.
+      lvl        Schwellwert je Komponente (Skalar oder Liste, Einheit der
+                 Daten). Default 3* 1.4826* MAD( diff( data)).
+      despikeperc Anteil (0...1) der staerksten Kandidaten, die geprueft werden.
+      percvals   [75, 25] (nur noch fuer Debug-Ausgaben verwendet).
+    debug        True: Zwischenausgaben und Plots.
+    Attribut (nach dem Konstruktor setzbar):
+    KeepAugSpec  True: Spektren bei aug auf dem augmentierten Raster lassen
+                 (keine Interpolation auf das Originalraster).
+
+
+    ERGEBNIS-ATTRIBUTE
+    ------------------
+    faxis        Frequenzen (Hz) bzw. Perioden (s), fftshift-Anordnung.
+    fraxis       Frequenzen in Hz, auch bei PeriodAxis.
+    posind       Indizes mit f > 0;  negind: f < 0;  dcind: f = 0.
+    fmin, fnyq   Frequenzaufloesung 1/( N dt) und Nyquistfrequenz 1/( 2 dt).
+    fdataFFT     FFT-Spektrum (komplex, A/sqrt( Hz)), aus fdata().
+    fdataSlep    Multitaper-Spektrum (Betrag aus Slepian, Phase der FFT),
+                 aus fdataMag().
+    filter       Filterfenster (gleiche Laenge wie faxis).
+    filtfdata    gefiltertes Spektrum;  filtdata: gefilterte Zeitreihe
+                 (Originallaenge, mit Mittelwert).
+    filtvalid    ohne aug: False, wo das Hann-Fenster < winfloor war
+                 (Raender; dort ist filtdata unzuverlaessig).
+    AugPowerWeights Leistungsgewichte der Augmentation (None ohne aug).
+    avg          Mittelwert je Komponente (wird in Zeitreihen re-addiert).
+
+
+    BEISPIEL-DATEN (fuer alle Beispiele)
+    ------------------------------------
+        import numpy as np
+        from frqfilter import FrqFilter, field_augment
+        rng = np.random.default_rng( 0)
+        dt = 0.1
+        t = np.arange( 6000)* dt
+        x = np.vstack( [ 20.0 + np.sin( 2* np.pi* 0.5* t + k)
+                         + 0.3* np.sin( 2* np.pi* 1.5* t)
+                         + 0.1* rng.standard_normal( t.size) for k in range( 3)])
+        # x.shape = ( 3, 6000) -> axis = 1;  x.T mit axis = 0
+
+
+    METHODEN
+    --------
+    fdata()
+        FFT-Spektrum (A/sqrt( Hz)) mit Hann-Fenster oder Field Augmentation.
+        Rueckgabe: faxis, fdataFFT (Form wie data). Quelle: [1], [13].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True)
+            faxis, S = F.fdata()
+            fpk = faxis[F.posind][ np.argmax( np.abs( S[0, F.posind]))]   # 0.5 Hz
+
+    fdataMag( )
+        Multitaper-Spektrum (Slepian-Taper, NW = 5, NumOfSlep Taper,
+        eigenwertgewichtet). Betrag mit geringerer Varianz als fdata();
+        nicht invertierbar (zum Filtern siehe __SlepGainToFFT__).
+        Rueckgabe: faxis, fdataSlep. Quelle: [2], [3], [4] (DynSlep).
+        Beispiel:
+            F = FrqFilter( data = x.T, axis = 0, dt = dt, NumOfSlep = 5)
+            faxis, M = F.fdataMag()                # M.shape = ( 6000, 3)
+            F = FrqFilter( data = x, axis = 1, dt = dt, DynSlep = True)
+            faxis, M = F.fdataMag();  print( F.NumOfSlep)
+
+    frqfilter()
+        Filtert mit lbub oder exp ( kind = 'pass' | 'block') im FFT-Bereich
+        und transformiert zurueck.
+        Rueckgabe: faxis, filtfdata, filter, filtdata (filtdata mit
+        Mittelwert, Originallaenge). Quelle: [1], [13].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True,
+                           lbub = ( 0.3, 0.8, 8.0), kind = 'pass')
+            faxis, filtS, filt, y = F.frqfilter()  # nur 0.5 Hz bleibt
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True,
+                           PeriodAxis = True, lbub = ( 1.25, 3.33, 8.0), kind = 'pass')
+            faxis, filtS, filt, y = F.frqfilter()  # gleiches Band in Perioden
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True,
+                           exp = ( 1.5, 8.0), kind = 'block')
+            faxis, filtS, filt, y = F.frqfilter()  # 1.5 Hz entfernt
+
+    GetNoiseLevel( data = None, perc = 0.05, stat = 'mean', dof = None)
+        Rauschpegel (A/sqrt( Hz)) aus dem Anteil perc der hoechsten positiven
+        Frequenzen. data = None: Multitaper-Spektrum (fdataSlep, wird bei
+        Bedarf berechnet). stat = 'median' mit chi^2-Korrektur (dof = 2 fuer
+        ein FFT-Spektrum, 2* NumOfSlep fuer fdataSlep). Rueckgabe: float.
+        Quelle: [3] (Kap. 6, chi^2-Verteilung von Spektralschaetzern).
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt)
+            noise = F.GetNoiseLevel( perc = 0.2, stat = 'median')
+            faxis, S = F.fdata()
+            noise_fft = F.GetNoiseLevel( data = S, perc = 0.2)
+            # beide ~ 0.1* sqrt( dt) = 0.0316
+
+    DeSpike()
+        Ersetzt Spikes, NaN und inf in self.data (mit Mittelwert). Kandidaten
+        aus FindPercMostOffSamples; ersetzt wird nur, wenn |Sample - Hilfsreihe|
+        > lvl. Rueckgabe: despdata, newchgind (ersetzte Indizes je Komponente).
+        Quelle: [11], [12], [14].
+        Beispiel:
+            xs = x.copy();  xs[:, 1234] += 8.0
+            F = FrqFilter( data = xs, axis = 1, dt = dt, rplval = 'mean',
+                           lvl = [ 1.0, 1.0, 1.0])
+            y, idx = F.DeSpike()                   # idx -> [ 1234] je Komponente
+
+    DSpike()      (neu)
+        DeSpike der mittelwertfreien Reihe; self.data bleibt unveraendert,
+        Ausgabe mit Mittelwert und in der Form der Eingabe (1D bleibt 1D).
+        Rueckgabe: DeSpikedData, newchgind. Quelle: [11], [12].
+        Beispiel:
+            F = FrqFilter( data = xs, axis = 1, dt = dt, rplval = 'linear')
+            y, idx = F.DSpike()
+            F = FrqFilter( data = xs[0], dt = dt)
+            y1, idx1 = F.DSpike()                  # y1.shape = ( 6000,)
+
+    FindPercMostOffSamples( spikewidth = 5, zthresh = 1.5)
+        Spike-Kandidaten: echte Extrema, deren 2. Differenz einen
+        modifizierten Z-Score |0.6745 ( d2 - median)/ MAD| > zthresh hat,
+        gruppiert ueber spikewidth Samples. Rueckgabe: Liste boolescher
+        Masken je Komponente. Quelle: [11].
+        Beispiel:
+            F = FrqFilter( data = xs, axis = 1, dt = dt)
+            cand = F.FindPercMostOffSamples( zthresh = 3.5)
+            cand[0][1234]                          # True
+
+    AnaSig()
+        Analytisches Signal (Hilbert) der mittelwertfreien Reihe, optional
+        mit aug gegen Randeffekte. Rueckgabe: Huellkurve |z|, Phase arg( z);
+        self.Anadata = z + avg. Sinnvoll fuer schmalbandige Reihen, also
+        nach einem Bandpass. Quelle: [15].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True,
+                           lbub = ( 0.3, 0.8, 8.0), kind = 'pass')
+            faxis, filtS, filt, y = F.frqfilter()
+            G = FrqFilter( data = y, axis = 1, dt = dt, aug = True)
+            env, phase = G.AnaSig()                # env ~ 1.0
+
+    SSAFilterSpec( mode = 'fundamental', f0 = None, peak_db = 10, fund_db = 15,
+                   side_db = 3, edge_db = 3, rel_tol = 0.01, maxmiss = 2,
+                   maxorder = None, basewin = None, base_rank = 3,
+                   fill = 'noise', seed = 0, L = None, rank = None,
+                   energy = None, threshold_db = None, alpha = 0.01)      (neu)
+        Oberwellenfilter auf self.fdataFFT (nach __myFFTproc__): Untergrund
+        aus gleitendem Median + SSA, Peaks ueber dem Untergrund werden zu
+        Reihen k* f0 gruppiert; 'fundamental' laesst f0 stehen und senkt
+        2 f0, 3 f0, ... auf den Untergrund ('noise': Zufallsphase).
+        Weitere Modi: 'remove', 'extract', 'denoise'.
+        Oberwellen muessen eine Fehlalarm-Schwelle (alpha je Reihe) aus der
+        Rauschstatistik des Spektrums ueberschreiten (Exponentialverteilung
+        der Leistung, Bonferroni ueber Fensterbreite und Ordnungen) [3].
+        Ergebnis: self.filtfdataSSA, self.filtdataSSA, self.SSAInfo
+        (je Komponente 'series' mit f0 und [( k, f_k)]).
+        Quelle: [8], [9], [10].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True)
+            F.__myFFTproc__()
+            F.SSAFilterSpec( mode = 'fundamental')
+            F.__Ret2OldLen__()                     # filtdataSSA: Originallaenge + avg
+            F.SSAInfo[0]['series'][0]['f0']        # ~ 0.5 Hz, nur Oberwelle k = 3
+            # oder direkt: FrqFilter( ..., RemoveSubHarm = True).fdata()
+
+    SimsSlepian( seglen = None, overlap = 0.5, W = 4, K = None,
+                 bands_per_decade = 8, min_ratio = 0.999, prewhiten = 'ar1')   (neu)
+        Je Komponente: K Slepian-Eigenspektren je Zeitintervall, daraus die
+        K x K Taper-Kreuzspektralmatrix, gemittelt ueber die Intervalle (Sims-
+        artige Mittelung). PSD = gewichtete Spur, Kohaerenz = lambda_max/ Spur:
+        hoch fuer stationaere Toene, ~ 1/ K fuer Rauschen. 99 %-Schwelle per
+        Monte Carlo, AR(1)-Prewhitening gegen Scheintoene in rotem Rauschen.
+        Ausgaben in der Orientierung von data: SimsFaxis, SimsPSD, SimsAmp,
+        SimsCoh, SimsOff, SimsCohCrit, SimsValid, SimsBand, SimsRho, SimsInfo.
+        Quelle: [5] (Mittelung), [3], [6] (Multitaper, Eigenspektren),
+        [7] (Rotes Rauschen, AR(1)-Hintergrund).
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt)
+            F.SimsSlepian( seglen = 1024, W = 4)
+            ton = F.SimsValid & ( F.SimsCoh[0] > F.SimsCohCrit)
+            F.SimsFaxis[ ton]                      # Bins um 0.5 Hz und 1.5 Hz
+            # (99 %-Schwelle: ~1 % der Rausch-Bins liegen ebenfalls darueber)
+
+    PCARotate( TmSeries, L = None, rank = None, energy = None, threshold_db = None)
+        SSA-Rekonstruktion einer Reihe aus den ausgewaehlten Komponenten.
+        Rueckgabe: PCATmSeries, Maxind, Maxvecs, Maxvals, MaxVt,
+        MaxApproxSerLen. Quelle: [8], [9].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt)
+            r = F.PCARotate( x[0] - x[0].mean(), rank = 4)
+            glatt = r[0]                           # 2 Sinus = 4 Komponenten
+
+    ArtExtendSpec( FrqSeries, L = None, rank = None, energy = None, threshold_db = None)
+        SSA-Zerlegung einer Reihe (Kompatibilitaets-Wrapper).
+        Rueckgabe: ind, U, s, Vt, H, N. Quelle: [8].
+        Beispiel:
+            ind, U, s, Vt, H, N = F.ArtExtendSpec( x[0] - x[0].mean(), L = 200,
+                                                   energy = 0.99)
+
+    GenerateHankel( Series, L)  /  diagonalAveragedArray( H)
+        Trajektorienmatrix L x ( N - L + 1) bzw. Rueckweg durch Mittelung
+        ueber die Antidiagonalen. Quelle: [8].
+        Beispiel:
+            H = F.GenerateHankel( x[0], 100)
+            np.allclose( F.diagonalAveragedArray( H), x[0])   # True
+
+    crossings_nonzero_all( data)
+        Anzahl der Vorzeichenwechsel einer Reihe.
+        Beispiel:
+            n = F.crossings_nonzero_all( x[0] - x[0].mean())   # ~ 2* 0.5 Hz* 600 s
+
+    ThomsonMultitaperAdj( Spektrum)
+        Adaptive Bestimmung der Taperzahl (intern fuer DynSlep, nutzt EstSpec
+        und EstWeigh). Rueckgabe: nOpt, EstSpec. Quelle: [4], [2].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt, DynSlep = True)
+            faxis, M = F.fdataMag();  F.NumOfSlep
+
+    FIELDAUGMENT( tseries, data)  /  field_augment( tseries, data, axis, dt)
+        Field Augmentation: Spiegeln, Ausschnitt der Laenge 2**n >= 1.5 N,
+        lineare Trendkorrektur der Erweiterung auf b_avg, halbe Parzen-
+        Fenster an den Raendern [13]. Der Mittelwert wird in __myFFTproc__
+        vorher entfernt. Die Erweiterung ist eine gespiegelte Kopie: Toene
+        verlieren dadurch ihre Phasenkohaerenz ueber die volle Laenge.
+        FIELDAUGMENT setzt zusaetzlich augt, augdata, orgStartInd,
+        orgEndInd (exklusiv), fmin, AugPowerWeights.
+        Rueckgabe: augt, augdata, orgStartInd, orgEndInd.
+        Quelle: Idee R. Egli (ZAMG, pers. Mitteilung); Parzen-Fenster [13].
+        Beispiel:
+            xm = x - x.mean( axis = 1, keepdims = True)
+            augt, augx, i0, i1 = field_augment( t, xm, axis = 1)
+            np.allclose( augx[:, i0:i1], xm)       # True, augx.shape = ( 3, 16384)
+            F = FrqFilter( data = x, axis = 1, dt = dt)
+            augt, augx, i0, i1 = F.FIELDAUGMENT( t, xm)
+
+
+    INTERNE METHODEN, die direkt genutzt werden koennen
+    ---------------------------------------------------
+    __myFFTproc__()            FFT -> self.fdataFFT (augmentierte Laenge). [1]
+    __MySlepianApproachMag__( W = 5)  Multitaper -> self.fdataSlep. [2], [3]
+    __SlepGainToFFT__( filtfdataMag = None, eps = 1e-12)      (neu)
+        Gain G = |filtfdataMag|/ |fdataSlep| auf self.fdataFFT anwenden ->
+        self.filtfdata. eps ist relativ zum Maximum je Komponente.
+    __myInvFFTProc__( winfloor = 0.1)  filtfdata -> filtdata (mittelwertfrei).
+    __WinCorr__( td, tax, winfloor = 0.1)   Hann-Fenster herausrechnen (ohne aug),
+        genutzt von __myInvFFTProc__ und SSAFilterSpec.
+    __Ret2OldLen__()  Spektren auf das Originalraster, Zeitreihen ausschneiden
+        und avg addieren; bereits zurueckgefuehrte Arrays werden uebersprungen.
+    Beispiel (Filter im Slepian-Spektrum festlegen, Zeitreihe ueber FFT):
+            F = FrqFilter( data = x, axis = 1, dt = dt, aug = True)
+            F.__MySlepianApproachMag__( W = 5)
+            F.__myFFTproc__()                      # danach, gleiche Laenge
+            F.filtfdataMag = np.where( np.abs( F.fraxis) > 1.0, 0.0, F.fdataSlep)
+            F.__SlepGainToFFT__()
+            F.__myInvFFTProc__()
+            F.__Ret2OldLen__()                     # F.filtdata: Tiefpass 1 Hz
+
+
+    LITERATUR
+    ---------
+    [1]  Heinzel, G., Ruediger, A., Schilling, R. (2002): Spectrum and
+         spectral density estimation by the Discrete Fourier transform (DFT),
+         including a comprehensive list of window functions and some new
+         flat-top windows. Max-Planck-Institut fuer Gravitationsphysik,
+         Hannover.
+    [2]  Thomson, D. J. (1982): Spectrum estimation and harmonic analysis.
+         Proceedings of the IEEE 70(9), 1055-1096.
+    [3]  Percival, D. B., Walden, A. T. (1993): Spectral Analysis for
+         Physical Applications: Multitaper and Conventional Univariate
+         Techniques. Cambridge University Press.
+    [4]  Karnik, S., Romberg, J., Davenport, M. A. (2021): Thomson's
+         multitaper method revisited. arXiv:2103.11586.
+    [5]  Sims, W. E., Bostick, F. X., Smith, H. W. (1971): The estimation of
+         magnetotelluric impedance tensor elements from measured data.
+         Geophysics 36(5), 938-942.
+    [6]  Slepian, D. (1978): Prolate spheroidal wave functions, Fourier
+         analysis, and uncertainty - V: The discrete case. Bell System
+         Technical Journal 57(5), 1371-1430.
+    [7]  Mann, M. E., Lees, J. M. (1996): Robust estimation of background
+         noise and signal detection in climatic time series. Climatic Change
+         33, 409-445.
+    [8]  Golyandina, N., Nekrutkin, V., Zhigljavsky, A. (2001): Analysis of
+         Time Series Structure: SSA and Related Techniques. Chapman & Hall/CRC.
+    [9]  Vautard, R., Ghil, M. (1989): Singular spectrum analysis in nonlinear
+         dynamics, with applications to paleoclimatic time series.
+         Physica D 35, 395-424.
+    [10] Jacobsen, E., Kootsookos, P. (2007): Fast, accurate frequency
+         estimators. IEEE Signal Processing Magazine 24(3), 123-125
+         (parabolische Peak-Interpolation in _refine_peak).
+    [11] Iglewicz, B., Hoaglin, D. C. (1993): How to Detect and Handle
+         Outliers. ASQC Quality Press (modifizierter Z-Score).
+    [12] Rousseeuw, P. J., Croux, C. (1993): Alternatives to the median
+         absolute deviation. Journal of the American Statistical Association
+         88(424), 1273-1283 (MAD, Faktor 1.4826).
+    [13] Harris, F. J. (1978): On the use of windows for harmonic analysis
+         with the discrete Fourier transform. Proceedings of the IEEE 66(1),
+         51-83 (Hann-, Parzen-, Exponential-/Poisson-Fenster).
+    [14] Virtanen, P. et al. (2020): SciPy 1.0: fundamental algorithms for
+         scientific computing in Python. Nature Methods 17, 261-272
+         (scipy.interpolate.interp1d, scipy.signal).
+    [15] Marple, S. L. (1999): Computing the discrete-time "analytic" signal
+         via FFT. IEEE Transactions on Signal Processing 47(9), 2600-2603.
     """
     class MyException(Exception):
         """
@@ -561,7 +711,15 @@ class FrqFilter:
         self.PercMostOffSamplesList = []
         self.percvals = [75, 25]
         self.RemoveSubHarm = False
-        
+        # FIX (Review 4): Leistungsgewichte der Augmentation (gesetzt in FIELDAUGMENT);
+        # None = keine Augmentation -> WindowScale aus dem Zeitfenster
+        self.AugPowerWeights = None
+        # FIX (Review): Defaults fuer Filter-Parameter, sonst AttributeError in
+        # frqfilter() / __lbubfilt__ / __expfilt__, wenn kein Filter angegeben wurde
+        self.type = None
+        self.kind = None
+        self.lb, self.ub, self.ce, self.de = None, None, None, None
+
         
         ###############
         for item, value in kwargs.items():
@@ -618,8 +776,13 @@ class FrqFilter:
                             to apply DeSpike
                             """
                             self.despikeperc = value
-                            if( not isinstance( self.despikeperc, float)):
+                            # FIX (Review): auch int (z.B. 1) zulassen und Bereich pruefen
+                            #if( not isinstance( self.despikeperc, float)):
+                            if( not isinstance( self.despikeperc, (int, float)) or isinstance( self.despikeperc, bool)):
                                 raise self.MyException( 'Despikeperc is no float...')
+                            self.despikeperc = float( self.despikeperc)
+                            if( not ( 0.0 <= self.despikeperc <= 1.0)):
+                                raise self.MyException( 'Despikeperc has to be between 0.0 and 1.0...')
                             if( self.debug):
                                 print( 'self.despikeperc in __init__ routine: {}'.format( self.despikeperc))
                                 #sys.exit()
@@ -642,19 +805,41 @@ class FrqFilter:
             #print( 'np.shape( np.nanstd( np.gradient( self.data, axis = self.axis), axis = self.axis) )', np.shape( np.nanstd( np.gradient( self.data, axis = self.axis), axis = self.axis) ))
             #print( 'np.nanstd( np.gradient( self.data, axis = self.axis), axis = self.axis)', np.nanstd( np.gradient( self.data, axis = self.axis), axis = self.axis))
             #sys.exit()
-            self.lvl = 3.0 * np.nanstd( np.gradient( self.data, axis = self.axis), axis = self.axis) 
+            ##################################################################
+            # FIX (Review 4): Abbruch bei 1D-Daten mit axis = 1 (eine 1D-Reihe
+            # hat nur die Achse 0) und bei ungueltiger Achse
+            ##################################################################
+            if( np.ndim( self.data) == 1 and self.axis != 0):
+                raise self.MyException( '1D-Daten erfordern axis = 0 (uebergeben: axis = {}). '
+                                        'Fuer Zeilen-Orientierung data = x[np.newaxis, :] mit axis = 1 verwenden.'.format( self.axis))
+            if( np.ndim( self.data) not in ( 1, 2) or self.axis not in ( 0, 1)):
+                raise self.MyException( 'data muss 1D oder 2D sein und axis 0 oder 1 (ndim = {}, axis = {})'.format( np.ndim( self.data), self.axis))
+            ##################################################################
+            # FIX (Review 4): Default-Schwellwert fuer DeSpike robust ueber den
+            # MAD der ersten Differenz (sigma = 1.4826* MAD); die Standard-
+            # abweichung wurde von den Spikes selbst aufgeblaeht.
+            # Ein Sample wird nur ersetzt, wenn es mehr als lvl von der
+            # interpolierten Hilfsreihe abweicht.
+            ##################################################################
+            dd = np.diff( self.data, axis = self.axis)
+            mad = np.nanmedian( np.abs( dd - np.nanmedian( dd, axis = self.axis, keepdims = True)), axis = self.axis)
+            self.lvl = 3.0* 1.4826* mad
             self.rplval = 'mean'
             # checking for special DeSpiking procedure parameters
             #############
             for item, value in kwargs.items():
                 if( item == 'rplval'):
-                    self.rplval = value
+                    self.rplval = self.__check_rplval__( value)   # FIX (Review 4)
                     if( self.debug):
                         print( 'self.rplval is: {}'.format( self.rplval))
                 if( item == 'lvl'):
                     self.lvl = value
                     if( self.debug):
                         print( 'self.lvl is: {}'.format( self.lvl))
+                # FIX (Review): 'percvals' wurde bisher nur gelesen, wenn auch 'despike'
+                # uebergeben wurde. DeSpike() kann aber auch direkt aufgerufen werden.
+                if( item == 'percvals'):
+                    self.percvals = value
             #############
                 if( self.debug):
                     print( 'item is: {}'.format( item))
@@ -667,6 +852,11 @@ class FrqFilter:
                     self.dt = float( value)
                     if( self.debug):
                         print( 'self.dt is: {}'.format( self.dt))
+                    # FIX (Review): die abgeleiteten Groessen (len, t, fnyq, fmin, ...)
+                    # werden jetzt NACH der Schleife berechnet, damit auch der Default
+                    # dt = 1.0 funktioniert (vorher: AttributeError 'fmin', wenn dt
+                    # nicht uebergeben wurde, obwohl dt laut Doku optional ist).
+                if( False): # alter Block, siehe FIX oben
                     self.len = self.shape[self.axis]
                     self.baklen = self.len
                     self.augleng = self.len
@@ -781,6 +971,16 @@ class FrqFilter:
                     #de = value[1] # damping decrement
                     if( self.debug):
                         print( 'self.RemoveSubHarm is: {}'.format( self.RemoveSubHarm))
+            # FIX (Review): abgeleitete Groessen unabhaengig davon, ob dt uebergeben wurde
+            self.len = self.shape[self.axis]
+            self.baklen = self.len
+            self.augleng = self.len
+            self.t = np.arange( 0, float( self.len))* self.dt
+            self.fnyq = 1.0/ 2.0/ self.dt
+            self.fmin = 1.0/ float( self.len)/ self.dt
+            self.slepScale = 2.0* self.fnyq#/ np.pi
+            if( self.debug):
+                print( 'self.len, self.fnyq, self.fmin, self.slepScale: {}, {}, {}, {}'.format( self.len, self.fnyq, self.fmin, self.slepScale))
             """
             empty list for despiked series to remember which samples where
             replaced by self.rplval
@@ -815,316 +1015,257 @@ class FrqFilter:
     
     
     def __faxis__( self):
+        """
+        Frequenzachse (fftshift-Anordnung, wie die Spektren).
+        FIX (Review 4): Versatz entfernt. Bisher wurden alle f >= 0 um +fmin
+        verschoben (DC-Bin als fmin beschriftet, 7.000 Hz erschien bei 7.033 Hz).
+        Jetzt: exakte FFT-Frequenzen.
+            self.fraxis ... Frequenzen in Hz (immer, auch bei PeriodAxis)
+            self.faxis  ... Frequenzen oder bei PeriodAxis = True Perioden 1/ f
+                            (DC-Bin -> inf)
+            self.posind ... Indizes mit f > 0 (ohne DC)
+            self.negind ... Indizes mit f < 0
+            self.dcind  ... Index des DC-Bins (f = 0)
+        """
         self.fmin = 1.0/ float( self.len)/ self.dt
         self.fnyq = 1.0/ 2.0/ self.dt
-        self.faxis = fft.fftshift( fft.fftfreq( self.len, self.dt))
-        if( self.debug):
-            print( 'self.faxis is: {}'.format( self.faxis))
-            print( 'np.max( np.abs( self.faxis)) is: {}'.format( np.max( np.abs( self.faxis))))
-            print( 'self.fnyq is: {}'.format( self.fnyq))
-        poscheck = np.array( self.faxis >= 0.0, dtype = bool)
-        posind = np.argwhere( poscheck).flatten()
-        self.faxis[posind] = self.faxis[posind] + self.fmin
-        #self.faxis = fft.fftfreq( self.len, self.dt)
-        
+        self.fraxis = fft.fftshift( fft.fftfreq( self.len, self.dt))
+        self.posind = np.flatnonzero( self.fraxis > 0.0)
+        self.negind = np.flatnonzero( self.fraxis < 0.0)
+        self.dcind = int( np.flatnonzero( self.fraxis == 0.0)[0])
         if( self.PeriodAxis):
-            self.faxis = 1.0/ self.faxis
-            fmax = 1.0/ self.fmin
-            fmin = 1.0/ self.fnyq
-            negfmax = -1.0/ self.fmin
-            negfmin = -1.0/ self.fnyq
-            #a = self.faxis >= fmin
-            #b = self.faxis <= fmax
-            #c = self.faxis >= negfmax
-            #d = self.faxis <= negfmin
-            #self.posind = np.argwhere( a & b).flatten()#[0]
-            #self.negind = np.argwhere( c & d).flatten()#[0]
+            with np.errstate( divide = 'ignore'):
+                self.faxis = 1.0/ self.fraxis             # DC -> inf
         else:
-            fmin = self.fmin
-            fmax = self.fnyq
-            negfmax = -self.fnyq
-            negfmin = -self.fmin
-            #self.posind = np.argwhere( self.faxis >= self.fmin).flatten()#[0]
-            #self.negind = np.argwhere( self.faxis <= -self.fmin).flatten()#[0]
+            self.faxis = self.fraxis.copy()
         if( self.debug):
-            print( 'fmin', fmin, 'fmax', fmax, 'negfmax', negfmax, 'negfmin', negfmin)
-        a = self.faxis >= fmin
-        b = self.faxis <= fmax
-        c = self.faxis >= negfmax
-        d = self.faxis <= negfmin
-        
-        self.posind = np.argwhere( a & b).flatten()#[0]
-        #self.negind = np.argwhere( c & d).flatten()#[0]
-        self.negind = np.argwhere( np.invert( a & b)).flatten()#[0]
-        if( self.debug):
-            print( 'self.faxis is: {}'.format( self.faxis))
-            print( 'np.max( np.abs( self.faxis)) is: {}'.format( np.max( np.abs( self.faxis))))
-            print( 'self.fnyq is: {}'.format( self.fnyq))
-            print( 'self.faxis, self.posind, self.negind are: {}, {}, {}'.format( self.faxis, self.posind, self.negind))
-        if( self.debug):
-            print( 'self.faxis is: {}'.format( self.faxis))
-            print( 'shapes of self.faxis, self.posind, self.negind are: {}, {}, {}'.format( np.shape( self.faxis), np.shape( self.posind), np.shape( self.negind)))
-        #sys.exit()
+            print( 'shapes of self.faxis, self.posind, self.negind are: {}, {}, {}'.format(
+                   np.shape( self.faxis), np.shape( self.posind), np.shape( self.negind)))
         return
-    
-    
-    
+
+
     def FindPercMostOffSamples(self, **kwargs):
         #self.debug = True
-        print('\nCalling FindPercMostOffSamples...')
-        
+        if( self.debug): print('\nCalling FindPercMostOffSamples...')   # Review 5: nur mit debug
+    
         cpu_float_info = np.finfo(np.longdouble) ### get actual size of smallest
         # float point number of CPU in use.
-        if( __name__ == "__main__"):
-            self.__init__()
-        else:
-            pass
-        
-        
-        
+        # FIX (Review): self.__init__() ohne Argumente wuerde scheitern (kein 'data')
+        # und alle bisherigen Einstellungen ueberschreiben -> entfernt.
+        # FIX (Review): Liste bei jedem Aufruf neu anlegen. Vorher wurde bei
+        # wiederholtem Aufruf (z.B. DeSpike() zweimal oder fdata() + fdataMag()
+        # mit despike = True) an die alte Liste angehaengt und DeSpike() hat per
+        # zip() die Ergebnisse des ERSTEN Aufrufs verwendet.
+        self.PercMostOffSamplesList = []
+    
+        """
+        Parameter fuer die Spike-Erkennung (kwargs > Attribut > Default)
+        SpikeWidth: max. Breite eines Spikes in Samples; Extrema mit Abstand
+                    <= SpikeWidth gehoeren zum selben Spike
+        ZThresh:    Schwelle des modifizierten Z-Scores (Iglewicz & Hoaglin)
+                    fuer die Vorauswahl der Spike-Kandidaten
+                    
+        Beide Zahlen stammen vom Modified Z-Score nach Iglewicz & Hoaglin (1993). Das ist eine robuste Variante des normalen Z-Scores.
+
+        0,6745
+
+        Der normale Z-Score teilt durch die Standardabweichung σ. Die wird aber von den Ausreißern selbst stark aufgebläht.
+        Deshalb nimmt man stattdessen den MAD (Median der absoluten Abweichungen vom Median). Den beeinflussen Ausreißer kaum.
+        Bei normalverteilten Daten gilt MAD ≈ 0,6745 · σ. Die 0,6745 ist das 75-%-Quantil der Standardnormalverteilung, in Python scipy.stats.norm.ppf(0.75).
+        Mit 0.6745 * (x - median) / MAD rechnet man den MAD also auf σ um. Der Wert ist dann wie ein gewöhnlicher Z-Score zu lesen, also „wie viele σ weg vom Median“.
+
+        Gleichwertig kannst du schreiben: sigma = 1.4826 * mad (1,4826 = 1/0,6745), dann z = (d2 - med) / sigma.
+
+        1,5
+
+        Das ist der Schwellwert. Iglewicz & Hoaglin empfehlen als Faustregel 3.5 für 5% Wir sind also sensitiver und begrenzen durch die Anwendung von self.despikeperc.
+        Er entspricht grob „1,5 σ vom Median entfernt“. Bei reinem Normalrauschen liegen dort nur sehr wenige Punkte (etwa 13 %).
+        Es ist keine physikalische Konstante, sondern ein Tuning-Parameter. 
+        Ein kleinerer Wert (z. B. 1.2) findet mehr und schwächere Kandidaten, ein größerer (z. B. 5) nur sehr deutliche.
+
+        Die 1,5 verändert also vor allem, aus wie vielen Spikes diese 13 % berechnet werden.
+        """
+        SpikeWidth = int( kwargs.get( 'spikewidth', getattr( self, 'spikewidth', 5)))
+        #ZThresh = float( kwargs.get( 'zthresh', getattr( self, 'zthresh', 3.5))) # etwa stärkste 5% der spikes von denen self.sespikeperc dann noch die jeweilige prozent nimmt als max.
+        ZThresh = float( kwargs.get( 'zthresh', getattr( self, 'zthresh', 1.5))) # etwa stärkste 13% der spikes von denen self.sespikeperc dann noch die jeweilige prozent nimmt als max.
+    
         DiffData = np.diff( self.data, axis = self.axis)
-        try:
-            DiffData = DiffData - np.atleast_2d( np.nanmean( DiffData, axis = self.axis)).T
-        except:
-            DiffData = DiffData - np.atleast_2d( np.nanmean( DiffData, axis = self.axis))
-        
-        
-        
-        SignDfData = np.sign( DiffData)
-        if( self.axis == 1):
-            SignDfData = np.hstack( ( SignDfData, -SignDfData[:, -1:] ) )
-        if( self.axis == 0):
-            SignDfData = np.vstack( ( SignDfData, -SignDfData[-1:, :] ) )
-        #if( self.axis == 1):
-        #    SignDfData = np.hstack( ( -SignDfData[:, 1:1], SignDfData ) )
-        #if( self.axis == 0):
-        #    SignDfData = np.vstack( ( -SignDfData[:1, :], SignDfData ) )
-        
-        
-        
+        # FIX (Review): keepdims statt try/except. Bei axis = 0 und
+        # (Anzahl Samples - 1) == Anzahl Kanaele hat der try-Zweig still
+        # falsch gebroadcastet.
+        DiffData = DiffData - np.nanmean( DiffData, axis = self.axis, keepdims = True)
+    
+        """
+        DiffData am Ende durch Wiederholung des letzten Samples verlaengern,
+        damit DiffData und self.data gleich lang sind.
+        """
         if( self.axis == 1):
             DiffData = np.hstack( ( DiffData, DiffData[:, -1:] ) )
-            #DiffData = np.hstack( ( DiffData[:, :1], DiffData ) )
         if( self.axis == 0):
             DiffData = np.vstack( ( DiffData, DiffData[-1:, :] ) )
-            #DiffData = np.vstack( ( DiffData[:1, :], DiffData ) )
-        
+    
+    
         if( self.debug):
             print( 'shape of self.data: {}'.format( np.shape( self.data)))
             print( 'shape of DiffData: {}'.format( np.shape( DiffData)))
-            print( 'shape of SignDfData: {}'.format( np.shape( SignDfData)))
-        
-    
-        
-        #DiffSignDfData = np.diff( SignDfData, axis = self.axis)
-        
-        if( self.axis == 1):
-            
-            DiffSignDfData = SignDfData[:, :-1] + SignDfData[:, 1:]
-            #DiffSignDfData = np.hstack( ( DiffSignDfData, DiffSignDfData[:, -1:] ) )
-            DiffSignDfData = np.hstack( ( DiffSignDfData[:, :1], DiffSignDfData ) )
-            #DiffSignDfData = np.hstack( ( DiffSignDfData[:, :1], DiffSignDfData) )
-            
-            #DiffDiffData = np.hstack( ( DiffDiffData, DiffDiffData[:, -1:] ) )
-            #DiffDiffData = np.hstack( ( DiffDiffData[:, :0], DiffDiffData) )
-            
-        if( self.axis == 0):
-            DiffSignDfData = SignDfData[:-1, :] + SignDfData[1:, :]
-            #DiffSignDfData = np.vstack( ( DiffSignDfData, DiffSignDfData[-1:, :] ) )
-            DiffSignDfData = np.vstack( ( DiffSignDfData[:1, :], DiffSignDfData ) )
-            #DiffSignDfData = np.vstack( ( DiffSignDfData[:1, :], DiffSignDfData) )
-            
-            #DiffDiffData = np.vstack( ( DiffDiffData, DiffDiffData[-1:, :] ) )
-            #DiffDiffData = np.vstack( ( DiffDiffData[:0, :], DiffDiffData) )
-        
-        
-        
-
-        
-        if( self.debug):
             print( 'DiffData: {}'.format( DiffData))
             print( 'self.data: {}'.format( self.data))
-            
-            
-            
-            
-            print( 'shape of self.data: {}'.format( np.shape( self.data)))
-            print( 'shape of SignDfData: {}'.format( np.shape( SignDfData)))
-            print( 'shape of DiffSignDfData: {}'.format( np.shape( DiffSignDfData)))
-            
-            
+            print( 'SpikeWidth: {}, ZThresh: {}'.format( SpikeWidth, ZThresh))
             print(f"Machine Epsilon (eps): {cpu_float_info.eps}")
             print(f"Number of Mantissa Bits: {cpu_float_info.nmant}")
             print(f"Smallest usable positive number (tiny): {cpu_float_info.tiny}")
-            
+    
         if( self.axis == 1):
-            DiffData, self.data, DiffSignDfData = DiffData.T, self.data.T, DiffSignDfData.T
-        for d, od, dd in zip( DiffData.T, self.data.T, DiffSignDfData.T):
+            DiffData, self.data = DiffData.T, self.data.T
+        for d, od in zip( DiffData.T, self.data.T):
             # check each column separately
-            bd = np.copy( d)
-            bd = np.hstack( ( bd[0], bd, bd[-1]) )
             d = d - np.nanmedian( d)
-            MaxDSortedList = []
-            MaxDDSortedList = []
             if( self.debug):
                 print( 'd is: {}'.format( d))
-                
+    
             """
-            Condition to be met for finding maxima
-            Check where the sum of two consecutive DiffData sample signs sum up
-            to zero and therefor a change in trend happens 
-            (aka a maximum or a minimum)  --- same indices as self.data                    
+            Zweite Ableitung mit gleichen Indizes wie self.data:
+            d[k] = od[k+1] - od[k]  ->  d2[k] = d[k] - d[k-1]
+                                           = od[k+1] - 2*od[k] + od[k-1]
+            Mittelwert und Median von d fallen in der Differenz heraus.
+            d2[0] = 0 (kein Vorgaenger), d2[-1] = 0 (d am Ende wiederholt),
+            erstes und letztes Sample werden daher nie markiert.
+            d2 < 0 -> Maximum, d2 > 0 -> Minimum
             """
-            diffcond = ( ( d < bd[:-2]) & ( d < bd[2:])) | ( ( d > bd[:-2]) & ( d > bd[2:]))
-            #### introducing numpy array disguised by bd comparision ... so diffcond is already a numpy array
-            MaxCond = ( dd == 0) & ( np.abs( d) > 10.0* cpu_float_info.eps) & diffcond #( ( dd < 0 ) | ( dd > 0 ) )
-            
+            d2 = np.hstack( ( 0.0, np.diff( d)))
+    
             """
-            Find the indices to that maxima found with same indices as
-            self.data
+            Extrema in self.data --- same indices as self.data
+            Echter Vorzeichenwechsel der ersten Ableitung von od
+            (+ nach - oder - nach +). Plateaus (sign == 0) und NaN werden
+            bewusst ausgeschlossen, da das Produkt dort nicht < 0 ist.
             """
+            odSign = np.sign( np.diff( od))
+            ExtCond = np.hstack( ( False, odSign[:-1]* odSign[1:] < 0, False)) \
+                      & ( np.abs( d2) > 10.0* cpu_float_info.eps)
+            ExtInd = np.argwhere( ExtCond).flatten()
+    
+            """
+            Auffaellig spitze Extrema: robuster (modifizierter) Z-Score von d2
+            0.6745 = 75%-Quantil der Standardnormalverteilung -> MAD in sigma
+            """
+            d2Med = np.nanmedian( d2)
+            d2Mad = np.nanmedian( np.abs( d2 - d2Med))
+            if( d2Mad > 0):
+                z = 0.6745* ( d2 - d2Med)/ d2Mad
+                CandInd = ExtInd[ np.abs( z[ ExtInd]) > ZThresh]
+            else:
+                CandInd = np.array( [], dtype = int)
+    
+            MaxCond = np.zeros( np.shape( od), dtype = bool)
+            TopInd = np.array( [], dtype = int)
+    
+            if( CandInd.size):
+                """
+                Kandidaten mit Abstand <= SpikeWidth gehoeren zu einem Spike;
+                Spitze des Spikes = Kandidat mit groesstem |d2|
+                """
+                Groups = np.split( CandInd, np.where( np.diff( CandInd) > SpikeWidth)[0] + 1)
+                TipInd = np.array( [ g[ np.argmax( np.abs( d2[ g]))] for g in Groups])
+    
+                """
+                Limit the returned amount of found spikes according to the
+                percentage defined in self.despikeperc (staerkste nach |d2|)
+                """
+                TipSortedInd = np.argsort( np.abs( d2[ TipInd]))[::-1]
+                LengthToPick = int( float( len( TipInd))* self.despikeperc)
+                """
+                If returned LengthToPick is too small take at least the
+                strongest spike (vorher: alle Extrema)
+                """
+                if( LengthToPick == 0):
+                    LengthToPick = 1
+                TopInd = TipInd[ TipSortedInd[ :LengthToPick]]
+                MaxCond[ TopInd] = True
+    
+                if( self.debug):
+                    print( 'len( TipInd): {}'.format( len( TipInd)))
+                    print( 'LengthToPick: {}'.format( LengthToPick))
+    
+                """
+                Fusspunkte ergaenzen: naechstes Gegen-Extremum links und
+                rechts innerhalb von SpikeWidth, damit Maximum UND Minimum
+                eines Spikes markiert sind
+                """
+                for p in TopInd:
+                    OppInd = ExtInd[ np.sign( d2[ ExtInd]) == -np.sign( d2[ p])]
+                    LeftInd = OppInd[ ( OppInd < p) & ( OppInd >= p - SpikeWidth)]
+                    RightInd = OppInd[ ( OppInd > p) & ( OppInd <= p + SpikeWidth)]
+                    if( LeftInd.size):
+                        MaxCond[ LeftInd[-1]] = True
+                    if( RightInd.size):
+                        MaxCond[ RightInd[0]] = True
+    
             MaxInd = np.argwhere( MaxCond).flatten()
-            
+    
             """
-            Return the maxima values to that indices in DiffData --- NOT the 
-            orignal values if 
-            
-            e.g.
-            od = [1,-2,3,-4,5,-6,-7,-8] - aka self.data
-            
-            then
-            
-            d =  [-3, 5,-7, 9,-11,-1,-1,-1] - aka DiffData ### artifically 
-            extended at the last sample
-            
-            then
-            
-            dd = [0, 0, 0, 0, 0, -2, -2, -2] - aka DiffSignDfData ### 
-            artifically extended at the first sample and the last sample of the  
-            SignDfData variable is artifically multiplied by -1.
-            
-            now all three are equally long, 
-            
-            d extended artifically at the last sample by -11, by repetition of 
-            last sample
-            
-            dd extended artifically at first sample
-            with the sum derived by sign( -3) + sign( 5)
+            MaxDSortedList:  alle markierten Samples (Spitzen + Fusspunkte)
+            MaxDDSortedList: nur die Spitzen, absteigend nach |d2| sortiert
             """
-            try:
-                MaxD = np.array( od[ MaxInd ])
-            except IndexError as ex:
-                print( 'od', od)
-                print( 'MaxInd', MaxInd)
-                sys.exit()
-            
-            """
-            Return the maxima values to that indices in self.data --- NOT 
-            DiffData
-            """
-            MaxDD = np.array( d[ MaxInd ])
-            
-            """
-            Sort the maxima found in DiffData in decreasing order
-            """
-            MaxDSortedDInd = np.argsort( np.abs( MaxD))[::-1]
-            """
-            Sort the maxima found in self.data in decreasing order
-            """
-            MaxDDSortedDInd = np.argsort( np.abs( MaxDD))[::-1]
-            
-            if( False):#self.debug):
+            MaxDSortedList = MaxInd
+            MaxDDSortedList = TopInd
+    
+            if( self.debug):
+                print( 'MaxDSortedList is: {}'.format( MaxDSortedList))
+                print( 'MaxDDSortedList is: {}'.format( MaxDDSortedList))
+                print( 'od[ MaxDSortedList] is: {}'.format( od[ MaxDSortedList]))
+                print( 'd2[ MaxDDSortedList] is: {}'.format( d2[ MaxDDSortedList]))
+    
+                IsMax = d2[ MaxInd] < 0
+                t = np.arange( 0, len( od))
                 plt.close()
-                plt.loglog( np.abs( MaxD)[ MaxDSortedDInd], label = 'MaxD sorted decreasing')
-                plt.loglog( np.abs( MaxDD)[ MaxDDSortedDInd], label = 'MaxDD sorted decreasing')
-                plt.legend( loc = 'best')
-                plt.show()
-                
-                
-            """
-            Limit the returned amount of found maxima according to the percentage
-            defined in self.despikeperc
-            """
-            LengthToPick = int( float( len( MaxDSortedDInd))* self.despikeperc)
-            
-            
-            """
-            If returned LengthToPick is to small take at least the length of SortedDInd
-            #### TO BE CHECKED IF THAT IS A GOOD IDEA FOR "good" data
-            """
-            if( LengthToPick == 0):
-                LengthToPick = len( MaxDSortedDInd)
-            if( self.debug):
-                print( 'len( MaxDSortedDInd): {}'.format( len( MaxDSortedDInd)))
-                print( 'LengthToPick: {}'.format( LengthToPick))
-            if( self.debug):
-                plt.close()
-                print( 'MaxInd[ MaxDSortedDInd] is: {}'.format( MaxInd[ MaxDSortedDInd]))
-                print( 'MaxInd[ MaxDDSortedDInd] is: {}'.format( MaxInd[ MaxDDSortedDInd]))
-                
-                
-                ###
-                # Replacing sorted MaxInd by MaxInd for debugging
-                ###
-            """
-            extend the existing SortedList and FstDiffSortedList with
-            SortedDInd and FstSortedDInd respectively in order to return a list
-            of lists according to that amount of columns/ lines given
-            """
-            MaxDSortedList.extend( MaxInd[ MaxDDSortedDInd[:LengthToPick] ])
-            ### MaxDSortedList theoretically MaxDSortedList should be filled with
-            ### MaxInd[ MaxDSortedDInd[:LengthToPick] ], but since the indices
-            ### MaxDSortedDInd are based on self.data and not the DiffData
-            ### there would be samples selected which are maxima or minima in
-            ### self.data and not DiffData. Since we want to most "off samples"
-            ### we need to focus on the DiffData to get those indices which
-            ### correspond to them. MaxDSortedDInd on the contrary would
-            ### would return those samples with the highest magnitudes of the
-            ### original self.data, which is different to those samples, which
-            ### are most "off"
-            MaxDDSortedList.extend( MaxInd[ MaxDDSortedDInd[:LengthToPick] ])
-            if( self.debug):
-                #SortedList.extend( MaxInd)
-                
-                ###
-                #print( 'SortedList is: {}'.format( SortedList))
-                print( 'd[ np.array( MaxDDSortedList)] is: {}'.format( d[ np.array( MaxDDSortedList)]))
-                print( 'od[ np.array( MaxDSortedList)] is: {}'.format( od[ np.array( MaxDSortedList)]))
-            """
-            convert to arrays  --- maybe remove later, needed for debug eventually
-            """
-            MaxDSortedList = np.array( MaxDSortedList)
-            MaxDDSortedList = np.array( MaxDDSortedList)
-            
-            
-            if( self.debug):
-                plt.plot( np.arange( 0, self.len), od, alpha = 0.2, label = 'org')
-                plt.plot( np.arange( 0, self.len) + 0.5, d, alpha = 0.2, label = 'diff org  - unbiased')
-                #plt.plot( np.arange( 0, self.len), dd, alpha = 0.2, label = 'diffdiff org')
-                plt.plot( np.arange( 0, self.len)[MaxDDSortedList] + 0.5, d[MaxDDSortedList], linestyle = ' ', marker = 'x', alpha = 0.7, label = 'diff exceeding - unbiased')
-                plt.plot( np.arange( 0, self.len)[MaxDSortedList], od[MaxDSortedList], linestyle = ' ', marker = '+', alpha = 0.7, label = 'org exceeding')
-                
-                #plt.plot( np.arange( 0, self.len)[MaxDSortedList], dd[MaxDSortedList], linestyle = ' ', marker = '+', alpha = 0.7, label = 'diffdiff exceeding')
+                plt.plot( t, od, alpha = 0.4, label = 'org')
+                plt.plot( t + 0.5, d, alpha = 0.2, label = 'diff org  - unbiased')
+                plt.plot( t[ MaxInd[ IsMax]], od[ MaxInd[ IsMax]], linestyle = ' ', marker = '^', alpha = 0.8, label = 'maxima')
+                plt.plot( t[ MaxInd[ ~IsMax]], od[ MaxInd[ ~IsMax]], linestyle = ' ', marker = 'v', alpha = 0.8, label = 'minima')
                 plt.grid( which = 'both')
                 plt.legend( loc = 'best')
                 plt.show()
-                #
-                #MaxCond = MaxCond | np.insert( MaxCond, 0, MaxCond[0])[:-1] # shift the true and false by
-                # one element to the right and keeo the first element as it is
+    
+            # FIX (Review): Zurueckgegeben wird jetzt nur die mit
+            # self.despikeperc begrenzte Auswahl (Spitzen + Fusspunkte) als
+            # boolean array, nicht mehr alle gefundenen Extrema.
             self.PercMostOffSamplesList.append( MaxCond)
-        
+    
         if( self.axis == 1):
-            DiffData, self.data, DiffSignDfData = DiffData.T, self.data.T, DiffSignDfData.T
-        #sys.exit()
-        
-        
-        print('\nCalling FindPercMostOffSamples...done')
+            DiffData, self.data = DiffData.T, self.data.T
+    
+        if( self.debug): print('\nCalling FindPercMostOffSamples...done')   # Review 5: nur mit debug
         return self.PercMostOffSamplesList
+
     
     
+    # FIX (Review 4): zulaessige Interpolationsarten fuer rplval
+    # ( 'nearest', 'zero', 'previous', 'next' entfernt: Treppen-Interpolation,
+    # sie wurden bisher akzeptiert, ersetzten aber nichts)
+    RplIpolKinds = ( 'linear', 'slinear', 'quadratic', 'cubic')
+    RplRemoved = ( 'nearest', 'zero', 'previous', 'next')
+
+    def __check_rplval__( self, rplval):
+        """
+        rplval pruefen: 'mean', 'nan', eine Zahl oder eine Interpolationsart aus
+        RplIpolKinds. Entfernte Optionen ( RplRemoved) -> Warnung und 'linear'.
+        """
+        if( isinstance( rplval, str)):
+            r = rplval.lower()
+            if( r in self.RplRemoved):
+                warnings.warn( "rplval = '{}' wird nicht mehr unterstuetzt -> 'linear' wird verwendet".format( rplval))
+                return 'linear'
+            if( r in self.RplIpolKinds or r.startswith( 'mean') or r.startswith( 'na')):
+                return r
+            raise self.MyException( "rplval = '{}' ungueltig: erlaubt sind 'mean', 'nan', eine Zahl oder {}".format( rplval, self.RplIpolKinds))
+        if( isinstance( rplval, ( int, float, np.integer, np.floating)) and not isinstance( rplval, bool)):
+            return rplval
+        raise self.MyException( 'rplval = {} ungueltig'.format( rplval))
+
     def DeSpike( self, **kwargs):
         #self.debug = True
-        print('\nCalling despiking data...')
+        if( self.debug): print('\nCalling despiking data...')   # Review 5: nur mit debug
         #if( __name__ == "__main__"):
         #self.__init__(**kwargs)
         if( False):
@@ -1212,6 +1353,16 @@ class FrqFilter:
                 print( 'lvl got from self.lvl')
         except Exception as ex:
             raise self.MyException( ex)
+        # FIX (Review): scipy.interpolate.interp1d kennt nur Interpolations-
+        # arten wie 'linear'/'cubic'. Mit dem Default rplval = 'mean' (oder 'nan'
+        # bzw. einem float) stuerzte DeSpike() mit NotImplementedError ab, weil
+        # rplval direkt als kind= uebergeben wurde. Fuer die Hilfsreihe
+        # (IntpSeries) wird deshalb eine gueltige Interpolationsart verwendet.
+        rplval = self.rplval = self.__check_rplval__( rplval)   # FIX (Review 4)
+        if( isinstance( rplval, str) and rplval in self.RplIpolKinds):
+            ipolkind = rplval
+        else:
+            ipolkind = 'linear'
         #gc.enable()
         ###########################
         # REPLACE SPIKES WITH DEFINED VALUES FOR VALUES ABOVE lvl
@@ -1226,11 +1377,18 @@ class FrqFilter:
         #print( 'self.len', self.len)
         #print( 'np.shape( self.t)', np.shape( self.t))
         #sys.exit()
+        # FIX (Review): 1D-Daten in 2D umwandeln (vorher ValueError bei N, M = ...)
+        InputWas1D = ( np.ndim( self.data) == 1)   # FIX (Review 4): Ausgabe wieder 1D
+        if( InputWas1D):
+            self.data = np.atleast_2d( self.data)
+            if( self.axis == 0):
+                self.data = self.data.T
+            self.shape = np.shape( self.data)
         N, M = np.shape( self.data)
         if( True):#self.debug):
-            print('shape of self.data is: {}x{}'.format( N, M))
-            print( 'rplval', rplval)
-            print( 'lvl', lvl)
+            if( self.debug): print('shape of self.data is: {}x{}'.format( N, M))   # Review 5: nur mit debug
+            if( self.debug): print( 'rplval', rplval)   # Review 5: nur mit debug
+            if( self.debug): print( 'lvl', lvl)   # Review 5: nur mit debug
             #sys.exit()
         
         ####
@@ -1351,10 +1509,17 @@ class FrqFilter:
         # lvl is the manually defined level above which a sample value has to be
         # to be a spike and therefore needs to be removed
         ####
+        # FIX (Review 4): Schwellwert je Komponente (Skalar oder Liste/Array);
+        # vorher lieferte zip() mit einem Skalar nur EINE Komponente
+        ncomp = self.data.shape[1] if( self.axis == 0) else self.data.shape[0]
+        LvlArr = np.ravel( np.asarray( lvl, dtype = float))
+        LvlVec = np.broadcast_to( LvlArr if( LvlArr.size > 1) else LvlArr[0], ( ncomp,))
         self.FindPercMostOffSamples()
         
         if( self.axis == 1):
-            for d, av, lv, a, od in zip( Data, chkavgs.T, lvl.T, np.array( self.PercMostOffSamplesList), self.data):
+            # FIX (Review): enumerate, da k im Debug-Plot verwendet wird (vorher NameError);
+            # np.atleast_1d, damit auch lvl als Liste/Skalar funktioniert
+            for k, ( d, av, lv, a, od) in enumerate( zip( Data, chkavgs.T, LvlVec, np.array( self.PercMostOffSamplesList), self.data)):
                 #changeind.append( np.where( np.logical_or( np.logical_or( np.abs( d - av) > lv, np.isnan( d)), np.isinf( d))))
                 
                 if( self.debug):
@@ -1366,24 +1531,43 @@ class FrqFilter:
                 bad indices of the first difference
                 """
                 goodcond = np.invert( a)
+                # FIX (Review): NaN/Inf-Samples duerfen nicht als Stuetzstellen fuer
+                # die Interpolation verwendet werden (sonst NaN in IntpSeries)
+                goodcond = goodcond & np.isfinite( od)
                 #DevGoodCond = 3.0* np.nanstd( d[goodcond])
-                q3, q1 = np.percentile(d[a], self.percvals)
+                # FIX (Review): np.percentile auf leerem Array (keine Extrema gefunden)
+                # bzw. mit NaN liefert NaN/Fehler -> nanpercentile + Fallback
+                if( np.any( a & np.isfinite( d))):
+                    q3, q1 = np.nanpercentile(d[a], self.percvals)
+                else:
+                    q3, q1 = np.nanpercentile(d, self.percvals)
                 DevGoodCond = q3 - q1
                 """
                 deriving a smoothed timeseries from those samples not being a minima or maxima
                 """
-                IntpSeries = ipol.interp1d( time[ goodcond], od[ goodcond], bounds_error=False, kind=rplval, fill_value = 'extrapolate')(time)
+                IntpSeries = ipol.interp1d( time[ goodcond], od[ goodcond], bounds_error=False, kind=ipolkind, fill_value = 'extrapolate')(time) # FIX (Review): kind=ipolkind statt kind=rplval
                 """
                 Deriving a average o 3-element smoothing window of IntpSeries in order to care for
                 big spikes in the series' which are not one sample only
                 """
-                IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.insert( IntpSeries, -1, IntpSeries[0])[1:])/3.0
-                if( True):
+                # FIX (Review): rechter Nachbar war falsch: np.insert( x, -1, x[0])[1:]
+                # fuegt x[0] VOR dem letzten Element ein, d.h. das vorletzte Sample
+                # wurde mit x[0] statt mit x[-1] gemittelt. Korrekt: x[1:] + x[-1]
+                #IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.insert( IntpSeries, -1, IntpSeries[0])[1:])/3.0
+                IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.append( IntpSeries[1:], IntpSeries[-1]))/3.0
+                if( self.debug): # FIX (Review): war if( True) -> Ausgabe bei jedem Aufruf
                     print( 'IntpSeries: {}'.format( IntpSeries))
                     print( 'IntpSeries contains any nan: {}'.format( np.any( np.isnan( IntpSeries))))
                 """
                 Derive an upper and lower bound for a confidence interval in between which samples are assumed to be trustworthy.
                 """
+                ######################################################
+                # FIX (Review 4): Schwellwert lv (aus self.lvl) statt IQR der
+                # zweiten Differenz. Ersetzt wird NUR, wenn ein Kandidat
+                # mehr als lv von der Hilfsreihe (Interpolation ohne die
+                # Kandidaten) abweicht.
+                ######################################################
+                DevGoodCond = float( np.real( lv))
                 InptPlus = IntpSeries + DevGoodCond
                 InptNega = IntpSeries - DevGoodCond
                 
@@ -1398,14 +1582,25 @@ class FrqFilter:
                     plt.legend( loc = 'best')
                     plt.grid( which = 'both')
                     plt.show()
+                ##################################################################
+                # ###### FRAGE (Review) - ANFANG ######
+                # DevGoodCond ist der IQR der ZWEITEN Differenz (d) an den Extrema,
+                # wird hier aber als Toleranzband um die ORIGINALREIHE (od)
+                # verwendet. Fuer glatte Signale ist der IQR der 2. Differenz sehr
+                # klein (~ (2*pi*f*dt)^2 * Amplitude) -> sehr viele Samples landen
+                # ausserhalb des Bandes und werden ersetzt. Ist das so gewollt oder
+                # sollte das Band z.B. aus dem IQR von ( od - IntpSeries ) kommen?
+                ##################################################################
                 f = ( od < InptNega ) | ( od > InptPlus )
+                # ###### FRAGE (Review) - ENDE ######
+                # Ja notwendig um sehr kleine peaks allenfalls auch zu markieren
                 """
                 end
                 
                 
                 logical or to improve result of "a" selection
                 """
-                a = a | f
+                a = a & f   # FIX (Review 4): Kandidat UND ueber Schwellwert (vorher a | f)
                 b = np.isnan( d) # checking for NaN values
                 c = np.isinf( d) # checking for infinite values
                 ####
@@ -1423,13 +1618,16 @@ class FrqFilter:
                 #a = np.abs( d - av) > lv
                 
                 #a = ( np.abs( d - av) > lv) & a
-                boolnotvec = a | b | c
+                # FIX (Review 6): NaN/inf ueber die Daten selbst erkennen; die 2. Differenz
+                # markierte sonst auch beide Nachbarn eines NaN/inf-Samples
+                nf = np.invert( np.isfinite( od))
+                boolnotvec = a | nf
                 ####
                 # for those samples where non of conditions b... beeing NaN, 
                 # c...beeing a infinite or a ... exceeding a given level lv
                 # is fullfilled keep it
                 ####
-                boolyesvec = np.invert( a | b | c)
+                boolyesvec = np.invert( boolnotvec)
                 if( self.debug and ( np.any( boolnotvec))):
                     print( 'boolnotvec:\t:{}'.format( boolnotvec))
                     print( 'boolyesvec:\t:{}'.format( boolyesvec))
@@ -1449,19 +1647,13 @@ class FrqFilter:
                 #print( 'e is:\n\t{}'.format( e))
                 if( self.debug and ( np.any( boolnotvec))):
                     print( '\n\n\nf\t=\t{}'.format( f))
-                ####
-                # check if the amount of samples beeing badind referred to
-                # the amount of all samples in self.len is exceeding a given
-                # percentage rate self.despikeperc
-                ####
-                percchk = float( len( e))/float( self.len)
-                if( self.debug):
-                    print( 'percchk is {}'.format( percchk))
                     
                 changeind.append( e)
                 mygoodind.append( f)
         if( self.axis == 0):
-            for d, av, lv, a, od in zip( Data.T, chkavgs.T, lvl.T, np.array( self.PercMostOffSamplesList), self.data.T):
+            # FIX (Review): enumerate, da k im Debug-Plot verwendet wird (vorher NameError);
+            # np.atleast_1d, damit auch lvl als Liste/Skalar funktioniert
+            for k, ( d, av, lv, a, od) in enumerate( zip( Data.T, chkavgs.T, LvlVec, np.array( self.PercMostOffSamplesList), self.data.T)):
                 #changeind.append( np.where( np.logical_or( np.logical_or( np.abs( d - av) > lv, np.isnan( d)), np.isinf( d))))
                 
                 if( self.debug):
@@ -1475,24 +1667,43 @@ class FrqFilter:
                 bad indices of the first difference
                 """
                 goodcond = np.invert( a)
+                # FIX (Review): NaN/Inf-Samples duerfen nicht als Stuetzstellen fuer
+                # die Interpolation verwendet werden (sonst NaN in IntpSeries)
+                goodcond = goodcond & np.isfinite( od)
                 #DevGoodCond = 3.0* np.nanstd( d[goodcond])
-                q3, q1 = np.percentile(d[a], self.percvals)
+                # FIX (Review): np.percentile auf leerem Array (keine Extrema gefunden)
+                # bzw. mit NaN liefert NaN/Fehler -> nanpercentile + Fallback
+                if( np.any( a & np.isfinite( d))):
+                    q3, q1 = np.nanpercentile(d[a], self.percvals)
+                else:
+                    q3, q1 = np.nanpercentile(d, self.percvals)
                 DevGoodCond = q3 - q1
                 """
                 deriving a smoothed timeseries from those samples not being a minima or maxima
                 """
-                IntpSeries = ipol.interp1d( time[ goodcond], od[ goodcond], bounds_error=False, kind=rplval, fill_value = 'extrapolate')(time)
+                IntpSeries = ipol.interp1d( time[ goodcond], od[ goodcond], bounds_error=False, kind=ipolkind, fill_value = 'extrapolate')(time) # FIX (Review): kind=ipolkind statt kind=rplval
                 """
                 Deriving a average o 3-element smoothing window of IntpSeries in order to care for
                 big spikes in the series' which are not one sample only
                 """
-                IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.insert( IntpSeries, -1, IntpSeries[0])[1:])/3.0
-                if( True):
+                # FIX (Review): rechter Nachbar war falsch: np.insert( x, -1, x[0])[1:]
+                # fuegt x[0] VOR dem letzten Element ein, d.h. das vorletzte Sample
+                # wurde mit x[0] statt mit x[-1] gemittelt. Korrekt: x[1:] + x[-1]
+                #IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.insert( IntpSeries, -1, IntpSeries[0])[1:])/3.0
+                IntpSeries = ( np.insert( IntpSeries, 0, IntpSeries[0])[:-1] + IntpSeries + np.append( IntpSeries[1:], IntpSeries[-1]))/3.0
+                if( self.debug): # FIX (Review): war if( True) -> Ausgabe bei jedem Aufruf
                     print( 'IntpSeries: {}'.format( IntpSeries))
                     print( 'IntpSeries contains any nan: {}'.format( np.any( np.isnan( IntpSeries))))
                 """
                 Derive an upper and lower bound for a confidence interval in between which samples are assumed to be trustworthy.
                 """
+                ######################################################
+                # FIX (Review 4): Schwellwert lv (aus self.lvl) statt IQR der
+                # zweiten Differenz. Ersetzt wird NUR, wenn ein Kandidat
+                # mehr als lv von der Hilfsreihe (Interpolation ohne die
+                # Kandidaten) abweicht.
+                ######################################################
+                DevGoodCond = float( np.real( lv))
                 InptPlus = IntpSeries + DevGoodCond
                 InptNega = IntpSeries - DevGoodCond
                 
@@ -1507,14 +1718,24 @@ class FrqFilter:
                     plt.legend( loc = 'best')
                     plt.grid( which = 'both')
                     plt.show()
+                ##################################################################
+                # ###### FRAGE (Review) - ANFANG ######
+                # DevGoodCond ist der IQR der ZWEITEN Differenz (d) an den Extrema,
+                # wird hier aber als Toleranzband um die ORIGINALREIHE (od)
+                # verwendet. Fuer glatte Signale ist der IQR der 2. Differenz sehr
+                # klein (~ (2*pi*f*dt)^2 * Amplitude) -> sehr viele Samples landen
+                # ausserhalb des Bandes und werden ersetzt. Ist das so gewollt oder
+                # sollte das Band z.B. aus dem IQR von ( od - IntpSeries ) kommen?
+                ##################################################################
                 f = ( od < InptNega ) | ( od > InptPlus )
+                # ###### FRAGE (Review) - ENDE ######
                 """
                 end
                 
                 
                 logical or to improve result of "a" selection
                 """
-                a = a | f
+                a = a & f   # FIX (Review 4): Kandidat UND ueber Schwellwert (vorher a | f)
                 b = np.isnan( d)
                 c = np.isinf( d)
                 hind = np.argwhere( b | c).flatten()#[0]#.flatten()
@@ -1522,8 +1743,11 @@ class FrqFilter:
                 #a = np.abs( d - av) > lv
                 
                 #a = ( np.abs( d - av) > lv) & a
-                boolnotvec = a | b | c
-                boolyesvec = np.invert( a | b | c)
+                # FIX (Review 6): NaN/inf ueber die Daten selbst erkennen; die 2. Differenz
+                # markierte sonst auch beide Nachbarn eines NaN/inf-Samples
+                nf = np.invert( np.isfinite( od))
+                boolnotvec = a | nf
+                boolyesvec = np.invert( boolnotvec)
                 if( self.debug and ( np.any( boolnotvec))):
                     print( 'boolnotvec:\t:{}'.format( boolnotvec))
                     print( 'boolyesvec:\t:{}'.format( boolyesvec))
@@ -1537,20 +1761,9 @@ class FrqFilter:
                 #print( 'e is:\n\t{}'.format( e))
                 if( self.debug and ( np.any( boolnotvec))):
                     print( '\n\n\nf\t=\t{}'.format( f))
-                percchk = float( len( e))/float( self.len)
-                if( self.debug):
-                    print( 'percchk is {}'.format( percchk))
-                    #sys.exit()
+                
                 changeind.append( e)
                 mygoodind.append( f)
-            #print( 'changeind is: {}'.format( changeind[-1]))
-        #changeind = np.where( np.abs( Data - np.atleast_2d( avgs).T) > np.atleast_2d( lvl).T)
-        #if( self.debug):
-            #sys.stdin.readline()
-        #if( self.debug):
-            #print( 'np.shape( newchgind[k]) is: {}'.format( np.shape( newchgind[k])))
-        #    print( 'changeind is: {}'.format( changeind))
-        #    print( 'mygoodind is: {}'.format( np.shape( mygoodind)))
         newchgind = np.array( changeind, dtype = 'object')
         mygoodind = np.array( mygoodind, dtype = 'object')
         if( self.debug):
@@ -1558,14 +1771,7 @@ class FrqFilter:
             print( 'np.shape( mygoodind) is: {}'.format( np.shape( mygoodind)))
             print( 'np.shape( newchgind) is: {}'.format( np.shape( newchgind)))
             #sys.exit()
-        #########
-        #newchgind = []
-        #for li in changeind:
-        #    for el in li:
-        #        if( not el in newchgind):
-        #            newchgind.append(el[0])
-        #newchgind = np.unique( newchgind)
-        
+
         ####
         # for debugging purposes
         ####
@@ -1638,36 +1844,44 @@ class FrqFilter:
                                 print( 'shape of goodind: {}'.format( np.shape( goodind)))
                             
                             #badind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in goodind]
-                            if( len( badind) > 1):
+                            # FIX (Review), mehrere Fehler im 'mean'-Zweig:
+                            #  1) 'len( badind) > 1' -> ein einzelner Spike wurde nie ersetzt
+                            #  2) chgData[k, el] indiziert immer Zeilen; fuer axis == 0 sind
+                            #     die Reihen aber Spalten -> falsche Samples ersetzt
+                            #  3) die while-Schleifen konnten auf -1 (= letztes Sample!) bzw.
+                            #     auf Index N (IndexError) laufen, wenn am Rand kein gutes
+                            #     Sample existiert; 'chkval not in goodind' ist zudem O(n)
+                            #  -> Ersatz durch searchsorted auf den sortierten guten Indizes
+                            badind = np.array( badind, dtype = int)
+                            goodind = np.sort( np.array( goodind, dtype = int))
+                            goodind = np.setdiff1d( goodind, badind)
+                            series = chgData[k, :] if( self.axis == 1) else chgData[:, k]
+                            if( len( badind) > 0 and len( goodind) > 0):
                                 for el in badind:
-                                    chkval = el
-                                    while(chkval not in goodind and chkval >= 0):
-                                        chkval = chkval - 1
-                                    lwind = chkval
-                                    chkval = el
-                                    while(chkval not in goodind and chkval <= [N, M][self.axis]):
-                                        chkval = chkval + 1
-                                    upind = chkval
+                                    pos = np.searchsorted( goodind, el)
+                                    lwind = goodind[pos - 1] if( pos > 0) else None
+                                    upind = goodind[pos] if( pos < len( goodind)) else None
                                     if( self.debug):
                                         print( 'lwind: {}'.format( lwind))
-                                    #upind = (np.argwhere( el - goodind < 0).flatten())[0]
-                                    if( self.debug):
                                         print( 'upind: {}'.format( upind))
-                                    wa = np.exp( -np.abs( float( el - lwind)))
-                                    we = np.exp( -np.abs( float( el - upind)))
-                                    chgData[ k, el] = ( chgData[k, lwind]* wa + chgData[k, upind]* we)/ (wa+we)
+                                    if( lwind is None):
+                                        series[el] = series[upind]
+                                    elif( upind is None):
+                                        series[el] = series[lwind]
+                                    else:
+                                        wa = np.exp( -np.abs( float( el - lwind)))
+                                        we = np.exp( -np.abs( float( el - upind)))
+                                        series[el] = ( series[lwind]* wa + series[upind]* we)/ (wa+we)
                             if( self.debug):
                                 print( 'replacing following indexed elements with mean:')
                                 print( badind)
                                 print( 'shape of chgData before change: {}'.format( np.shape( chgData)))
                             if( self.debug):
-                                for n, el in enumerate( chgData[ k, badind]):
+                                for n, el in enumerate( series[ badind]):
                                     if( True):
                                         print( '\nreplaced element[{}] is equal to avgs{}={}'.format(n, k, el))
-                            sumbadind.append( badind)
-                    #elif( rplval.startswith('int')): GOOD TO HAVE BUT NOT IMPORTANT AT THE MOMENT
-                    #    
-                    elif( str(rplval).startswith('na') or rplval.startswith('Na') or rplval.startswith('NA') or rplval.startswith('nA')):
+                            sumbadind.append( badind) 
+                    elif( str(rplval).lower().startswith('na')): # (vereinfacht, gleiche Logik)
                         for k, (ind, badind) in enumerate( zip( mygoodind, newchgind)):
                             if( len( ind) > 0):
                                 #goodind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in newchgind[k]]
@@ -1675,16 +1889,20 @@ class FrqFilter:
                                 goodind = ind
                             else:
                                 goodind = np.arange( 0, [N, M][self.axis])
-                            #badind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in goodind]
-                            #print tplind[0]
-                            #print tplind[1]
-                            #Data[ k, badind] = np.nan
-                            chgData[ k, badind] = np.nan
+                            # FIX (Review): achsenabhaengig indizieren (vorher immer Zeile k)
+                            # und float-Array sicherstellen (NaN in int-Array nicht moeglich)
+                            if( not np.issubdtype( chgData.dtype, np.inexact)):
+                                chgData = chgData.astype( float)
+                            badind = np.array( badind, dtype = int)
+                            if( self.axis == 1):
+                                chgData[ k, badind] = np.nan
+                            else:
+                                chgData[ badind, k] = np.nan
                             sumbadind.append( badind)
                     
                     
                     
-                    elif( str( rplval).startswith( 'cubic') or str( rplval).startswith( 'linear')):
+                    elif( rplval in self.RplIpolKinds):   # FIX (Review 4): alle zulaessigen Interpolationsarten
                         if( np.isrealobj(chgData)):
                             temp = np.zeros( np.shape( chgData))
                         elif( np.iscomplexobj(chgData)):
@@ -1704,7 +1922,7 @@ class FrqFilter:
                                     #goodind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in newchgind[k]]
                                     #print( 'average of goodind[{}] is:\n\t{}'.format( k, np.mean( d[ goodind])))
                                     goodind = ind
-                                    print( 'for column {} there are {} good indices'.format( k, np.nanmax( np.shape( ind))))
+                                    if( self.debug): print( 'for column {} there are {} good indices'.format( k, np.nanmax( np.shape( ind))))   # Review 5: nur mit debug
                                 else:
                                     goodind = np.arange( 0, [N, M][self.axis])
                                 #badind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in goodind]
@@ -1715,24 +1933,13 @@ class FrqFilter:
                                     print( 'shape of time is: {}'.format( np.shape( time)))
                                     print( 'len( goodind) != [N, M][self.axis]', len( goodind) != [N, M][self.axis])
                                 if( len( goodind) != [N, M][self.axis]):
-                                    #if( str( rplval).startswith( 'linear')):
-                                    #    pl = np.polyfit( time[ goodind], d[ goodind], 1)
-                                    #elif( str( rplval).startswith( 'cubic')):
-                                    #    pl = np.polyfit( time[ goodind], d[ goodind], 3)
                                     if( self.debug):
                                         print( 'shape of time:\t{}'.format( np.shape( time)))
                                         print( 'shape of goodind:\t{}'.format( np.shape( goodind)))
                                         print( 'shape of d:\t{}'.format( np.shape( d)))
                                         print( 'goodind:\t{}'.format( goodind))
                                     temp[k,:] = ipol.interp1d( time[ goodind], d[ goodind], bounds_error=False, kind=rplval, fill_value = 'extrapolate')(time)
-                                    #dummy = np.polyval( pl, time[badind])
-                                    #sortorder = np.argsort( np.hstack( ( time[goodind], time[badind])))
-                                    #print( 'sortorder is: {}'.format( sortorder))
-                                    #if( True):
-                                    #    plt.plot( sortorder)
-                                    #    plt.show()
-                                    #dummy = np.hstack( ( d[goodind], dummy))[sortorder]
-                                    #temp[k, :] = dummy
+
                                 else:
                                     temp[k, :] = d
                                     #pass
@@ -1743,13 +1950,9 @@ class FrqFilter:
                                         if( np.isnan(el) or np.isinf( el)):
                                             print( '\n\tel[{}]\t=\t{}'.format( n, el))
                                             print( '\n\td[{}]\t=\t{}'.format( n, d[n]))
-                                    #sys.stdin.readline()
-                                    #plt.plot( time, temp[k, :])
-                                    #plt.show()
-                                    #sys.exit()
                                 if( np.any( np.isnan( temp[k,:]))):
                                     #print( "[{}]-th column has some nan's".format( k, d))
-                                    print( 'Colums with nans...\n\n\n')
+                                    if( self.debug): print( 'Colums with nans...\n\n\n')   # Review 5: nur mit debug
                                     raise self.MyException( "[{}]-th column has some nan's for temp[k,:]: {}".format( k, d))
                                 #input("Press Enter to continue...")
                             chgData = temp
@@ -1769,7 +1972,7 @@ class FrqFilter:
                                     #goodind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in newchgind[k]]
                                     #print( 'average of goodind[{}] is:\n\t{}'.format( k, np.mean( d[ goodind])))
                                     goodind = ind
-                                    print( 'for column {} there are {} good indices'.format( k, np.nanmax( np.shape( ind))))
+                                    if( self.debug): print( 'for column {} there are {} good indices'.format( k, np.nanmax( np.shape( ind))))   # Review 5: nur mit debug
                                 else:
                                     goodind = np.arange( 0, [N, M][self.axis])
                                 #badind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in goodind]
@@ -1790,14 +1993,6 @@ class FrqFilter:
                                         print( 'shape of d:\t{}'.format( np.shape( d)))
                                     #temp[k,:] = ipol.interp1d( time[ goodind], d[ goodind], bounds_error=False, kind=rplval, fill_value = 'extrapolate')(time)
                                     temp[:, k] = ipol.interp1d( time[ goodind], d[ goodind], bounds_error=False, kind=rplval, fill_value = 'extrapolate')(time)
-                                    #dummy = np.polyval( pl, time[badind])
-                                    #sortorder = np.argsort( np.hstack( ( time[goodind], time[badind])))
-                                    #print( 'sortorder is: {}'.format( sortorder))
-                                    #if( True):
-                                    #    plt.plot( sortorder)
-                                    #    plt.show()
-                                    #dummy = np.hstack( ( d[goodind], dummy))[sortorder]
-                                    #temp[k, :] = dummy
                                 else:
                                     temp[:, k] = d
                                     #pass
@@ -1808,13 +2003,9 @@ class FrqFilter:
                                         if( np.isnan(el) or np.isinf( el)):
                                             print( '\n\tel[{}]\t=\t{}'.format( n, el))
                                             print( '\n\td[{}]\t=\t{}'.format( n, d[n]))
-                                    #sys.stdin.readline()
-                                    #plt.plot( time, temp[k, :])
-                                    #plt.show()
-                                    #sys.exit()
                                 if( np.any( np.isnan( temp[:, k]))):
                                     #print( "[{}]-th column has some nan's".format( k, d))
-                                    print( 'Colums with nans...\n\n\n')
+                                    if( self.debug): print( 'Colums with nans...\n\n\n')   # Review 5: nur mit debug
                                     raise self.MyException( "[{}]-th column has some nan's for temp[k,:]: {}".format( k, d))
                                 #input("Press Enter to continue...")
                             chgData = temp
@@ -1822,22 +2013,30 @@ class FrqFilter:
                         
                         
                         del temp
-                elif( isinstance( rplval, float)):
+                elif( isinstance( rplval, ( int, float)) and not isinstance( rplval, bool)): # FIX (Review): auch int zulassen
                     for k, ( ind, badind) in enumerate( zip( mygoodind, newchgind)):
                         if( len( ind) > 0):
                             goodind = ind
                         else:
                             goodind = np.arange( 0, [N, M][self.axis])
                         #badind = [f for f in np.arange( 0, [N, M][self.axis]) if f not in goodind]
-                        chgData[ k, badind] = rplval
-                        for el in badind:
-                            sumbadind.append( el)
+                        # FIX (Review): achsenabhaengig indizieren (vorher immer Zeile k)
+                        badind = np.array( badind, dtype = int)
+                        if( self.axis == 1):
+                            chgData[ k, badind] = rplval
+                        else:
+                            chgData[ badind, k] = rplval
+                        # FIX (Review): vorher wurden einzelne ints angehaengt ->
+                        # chain(*sumbadind) weiter unten -> TypeError 'int' not iterable
+                        #for el in badind:
+                        #    sumbadind.append( el)
+                        sumbadind.append( badind)
                 else:
                     #print( 'wrong replacement value...stopping!')
                     #print( "[{}]-th column has some nan's".format( k, d))
                     raise self.MyException( 'wrong replacement value:\t{}...stopping!'.format( rplval))
         else:
-            print('\nNo values to change...continuing\n')
+            if( self.debug): print('\nNo values to change...continuing\n')   # Review 5: nur mit debug
             #pass
         if( self.debug):
             if( self.axis == 1):
@@ -1866,7 +2065,8 @@ class FrqFilter:
         if( self.debug):
             print( 'shape of despdata is now {}'.format( np.shape( self.despdata)))
         allchgindlen = len( list( chain(*sumbadind)))
-        print( '\n\n\n{} datasamples replaced by {} replacement value'.format( allchgindlen, rplval))
+        if( self.debug):
+            print( '\n\n\n{} datasamples replaced by {} replacement value'.format( allchgindlen, rplval))
         #inloopvarlist = [f[0] for f in list( locals().iteritems())]
         #selectlist = ['DeSpikedData', 'changeind']
         #dellist = [f for f in inloopvarlist if f not in selectlist]
@@ -1884,1633 +2084,707 @@ class FrqFilter:
             plt.show()
             print( 'displaying self.despdata...done')
         self.newchgind = newchgind
+        if( InputWas1D):
+            # FIX (Review 4): gleiche Form wie das Eingangssignal ( N,) statt ( N, 1);
+            # self.data ebenfalls wieder 1D
+            self.despdata = np.ravel( self.despdata)
+            self.data = np.ravel( self.data)
+            self.shape = np.shape( self.data)
         return self.despdata, self.newchgind
     
     
     
-    
-    #def FIELDAUGMENT( tseries, aseries):
     def FIELDAUGMENT( self, *args):
         """
-        @author: Niko Kompein, Idea by Ramon Egli
-        
-        FUNCTION FOR ARTIFICIAL AUGMENTATION OF TIMESERIES' TO BE PERIODIC
-        tseries ... timeseries array
-        tseries ... amplitude-series array
-        
-        both in numpy format
-        """
-        from numpy import shape, argmin, argmax, hstack, log2, ceil, floor, power, atleast_2d
-        try: ### oldschool python
-            from numpy import float, int, arange, max, nanmean, vstack, mod#, polyfit, polyval
-        except: ### python3 3.12+ python
-            from numpy import arange, max, nanmean, vstack, mod#, polyfit, polyval
-            from numpy import float64 as float
-            from numpy import int64 as int
-        from numpy import zeros
-        try: ### oldschool python
-            from scipy.signal import parzen#, exponential
-            from scipy import polyfit, polyval
-        except: ### python3 3.12+ python
-            from scipy.signal.windows import parzen#, exponential
-            from numpy import polyfit, polyval
-        
-        
-        
-        if( self.debug):
-            print( 'len( args)', len( args))
-            print( 'args', args)
-        if( len( args) == 2):
-            
-            aseries = args[1]
-            tseries = args[0]
-            if( self.debug):
-                print( 'shape of aseries is:\t{}'.format( shape( aseries)))
-                print( 'shape of tseries is:\t{}'.format( shape( tseries)))
-            if( aseries.ndim == 1):
-                aseries = atleast_2d( aseries)
-            M, N = shape(aseries)
-            minDim, maxDim = [ argmin( [M, N]), argmax( [M, N])]
-            #length = [ M, N][maxDim]
-            length = [ M, N][self.axis]
-            columns = [ M, N][not self.axis]
-            if( self.debug):
-                print( 'Dimensions of aseries: \n M, N:{},{}'.format( M, N ))
-                print( 'Dimensions of aseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-                print( 'shape of aseries is:\t{}'.format( shape( aseries)))
-                print( 'shape of tseries is:\t{}'.format( shape( tseries)))
-                print( 'length of aseries is:\t{}'.format( length))
-                #sys.exit()
-            
-            #if( M > N):
-            #    aseries = aseries.T # ROTATE IF aseries has more rows than columns
-            #####
-            # RECHECK DIMENSIONS
-            #####
-            M, N = shape(aseries)
-            minDim, maxDim = [ argmin( [M, N]), argmax( [M, N])]
-            #length = [ M, N][maxDim]
-            length = [ M, N][self.axis]
-            columns = [ M, N][not self.axis]
-            #print( 'Dimensions of aseries after transposition: \n M, N:{},{}'.format( M, N ))
-            #print( 'Dimensions of aseries after transposition: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            
-            
-            ########
-            # Remove mean
-            ########
-            if( False):
-                aseries = aseries - nanmean( aseries, axis = 0).T
-            
-            
-            
-            
-            dt = ( tseries[-1] - tseries[0])/( float( length) - 1.0)
-            if( self.debug):
-                print( 'sampling interval:{}'.format( dt))
-                print( 'length of tseries:{}'.format( max( shape( tseries))))
-                print( 'length of aseries is:\t{}'.format( length))
-            #print( 'length of aseries:{}'.format( max( shape( aseries))))
-            
-            if( self.axis == 1):
-                arev = aseries[:, ::-1] # reversed aseries for use in three_aseries
-                #print( 'shape of arev', np.shape( arev))
-                #print( 'shape of aseries', np.shape( aseries))
-                three_aseries = hstack(( arev, aseries[:, 1::], arev[:, 1::])) # three time long amplitude-series for further processing
-            elif( self.axis == 0):
-                arev = aseries[::-1, :] # reversed aseries for use in three_aseries
-                three_aseries = vstack(( arev, aseries[1::, :], arev[1::, :])) # three time long amplitude-series for further processing
-            #print( 'shape of three_aseries', np.shape( three_aseries))
-            del arev
-            if( self.debug):
-                print( 'sampling interval:{}'.format( dt))
-                print( 'length of three_aseries:{}'.format( max( shape( three_aseries))))
-                print( 'shape of three_aseries is:\t{}'.format( np.shape( three_aseries)))
-                print( 'shape of tseries is:\t{}'.format( np.shape( tseries)))
-                #sys.exit()
-            #print( 'length of three_aseries:{}'.format( max( shape( three_aseries))))
-            
-            U, V = shape(three_aseries) # dimensions of three_aseries
-            minDim, maxDim = [ argmin( [U, V]), argmax( [U, V])]
-            three_length = [ U, V][self.axis]
-            three_columns = [ U, V][not self.axis]
-            
-            atseries = tseries[0] + arange( tseries[0] - tseries[-1] , 2.0*( tseries[-1] - tseries[0]), dt)
-            #atseries = tseries[0] + arange( tseries[0] - tseries[-1] , 2.0*( tseries[-1] - tseries[0]) + dt, dt)
-            #print( 'shape of atseries is:\t{}'.format( np.shape( atseries)))
-            #print( 'Dimensions of three_aseries: \n U, V:{},{}'.format( U, V ))
-            #print( 'Dimensions of three_aseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            #print( 'atseries is: {}'.format( atseries))
-            #print( 'tseries[-1] - tseries[0] is: {}'.format( tseries[-1] - tseries[0]))
-            #print( '2 * (tseries[-1] - tseries[0]) is: {}'.format( 2.0*( tseries[-1] - tseries[0])))
-            #print( 'length of atseries:{}'.format( max( shape( atseries))))
-            if( self.debug):
-                print( 'three_length is: {}'.format( three_length))
-                print( 'three_columns is: {}'.format( three_columns))
-            if( self.debug):
-                # only for debugging
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 0
-                if( self.axis == 1):
-                    tas = (three_aseries - np.atleast_2d( nanmean( three_aseries, axis = self.axis)).T)
-                    aas = (aseries - np.atleast_2d( nanmean( aseries, axis = self.axis)).T)
-                elif( self.axis == 0):
-                    tas = (three_aseries - np.atleast_2d( nanmean( three_aseries, axis = self.axis)))
-                    aas = (aseries - np.atleast_2d( nanmean( aseries, axis = self.axis)))
-                print( 'np.shape( tas)', np.shape( tas))
-                print( 'np.shape( atseries)', np.shape( atseries))
-                print( 'np.shape( tseries)', np.shape( tseries))
-                print( 'np.shape( aseries)', np.shape( aseries))
-                if( self.axis == 0):
-                    plt.plot( atseries, tas[1:,k], 'r')
-                    plt.plot( tseries, aas[:,k], 'g')
-                elif( self.axis == 1):
-                    plt.plot( atseries, tas[k,1:], 'r')
-                    plt.plot( tseries, aas[k,:], 'g')
-                plt.show()
-                #sys.exit()
-            
-            
-            if( self.debug):
-                print( 'three_length is: {}'.format( three_length))
-                print( 'length is: {}'.format( length))
-                print( '1.5*length is: {}'.format( 1.5*length))
-            
-            cutlen = int( 1.5*length)
-            pow2len = int( power( 2.0, float( ceil( log2( float( cutlen)))))) # new length multiple of power 2
-            #halfpow2len = int( float( pow2len)/2.0)
-            if( self.debug):
-                print( 'pow2len is: {}'.format( pow2len))
-            if( mod( cutlen, 2) != 0):
-                remlen = three_length - pow2len + 1 # REMAIN LENGTH OF TIMESERIES WHICH WILL NOT BE RETURNED
-            else:
-                remlen = three_length - pow2len # REMAIN LENGTH OF TIMESERIES WHICH WILL NOT BE RETURNED
-            
-            firsthalfremlen = int( floor( float( remlen)/2.0))
-            secondhalfremlen = int( ceil( float( remlen)/2.0))
-            if( self.debug):
-                print( 'cutlen is: {}'.format( cutlen))
-                print( 'pow2len is: {}'.format( pow2len))
-                print( 'remlen is: {}'.format( remlen))
-                print( 'firsthalfremlen is: {}'.format( firsthalfremlen))
-                print( 'secondhalfremlen is: {}'.format( secondhalfremlen))
-
-            ######
-            # CHECK IF BOTH LENGTHS firsthalfremlen and secondhalfremlen TOGETHER ARE remlen long and correct if neccesary
-            ######
-            if( remlen != firsthalfremlen + secondhalfremlen):
-                secondhalfremlen = secondhalfremlen - 1
-                if( remlen != firsthalfremlen + secondhalfremlen):
-                    secondhalfremlen = secondhalfremlen + 2
-            if( self.debug):
-                print( 'firsthalfremlen is: {}'.format( firsthalfremlen))
-                print( 'secondhalfremlen is: {}'.format( secondhalfremlen))
-                print( 'remlen is: {}'.format( remlen))
-                print( 'three_length - secondhalfremlen is: {}'.format( three_length - secondhalfremlen))
-            #aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:]#  CUT augmented timeseries so that it is as long as aaseries in the end
-            if( self.axis == 1):
-                aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:]#  CUT augmented timeseries so that it is as long as aaseries in the end
-            elif( self.axis == 0):
-                aaseries = three_aseries[firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:, :]#  CUT augmented timeseries so that it is as long as aaseries in the end
-            orgStartInd = int( length) - ( firsthalfremlen + 2)
-            #orgStartInd, orgEndInd = int( length) - ( firsthalfremlen + 2), int( cutlen - 1) - ( firsthalfremlen) - 1 # REMEMBER indices of original timestamps tseries[0] and tseries[-1] in atseries 
-            orgEndInd = orgStartInd + length # REMEMBER indices of original timestamps tseries[0] and tseries[-1] in atseries 
-            #orgStartInd, orgEndInd = int( length) - ( firsthalfremlen + 1), int( 2* length -1) - ( firsthalfremlen) # REMEMBER indices of original timestamps tseries[0] and tseries[-1] in atseries 
-            if( self.debug):
-                print( 'orgStartind is:\n\t{}\norgEndInd is:\n\t{}'.format( orgStartInd, orgEndInd))
-            if( self.axis == 1):
-                if( max( shape( aaseries)) != pow2len): # only if i'm completedly confused
-                    aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 2 + pow2len:]
-            elif( self.axis == 0):
-                if( max( shape( aaseries)) != pow2len): # only if i'm completedly confused
-                    aaseries = three_aseries[firsthalfremlen + 1:firsthalfremlen + 2 + pow2len:, :]                
-            atseries = atseries[firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:] # CUT augmented timeseries so that it is as long as aaseries in the end
-            #print( 'atseries is: {}'.format( atseries))
-            #print( 'shape of atseries is: {}'.format( shape( atseries)))
-            #print( 'aaseries is: {}'.format( aaseries))
-            #print( 'shape of aaseries is: {}'.format( shape( aaseries)))
-            ####
-            # detrending boundary timeranges
-            ####
-            if( self.axis == 1):
-                temp = vstack( ( aaseries[:,0], aaseries[:,-1])).T
-                #print( 'shape of temp is: \n:{}'.format( shape( temp) ))
-                avg_int_lvls = nanmean( temp, axis = self.axis) 
-            elif( self.axis == 0):
-                temp = vstack( ( aaseries[0,:].T, aaseries[-1,:].T))
-                #print( 'shape of temp is: \n:{}'.format( shape( temp) ))
-                avg_int_lvls = nanmean( temp, axis = self.axis)                 
-            if( self.debug):
-                print( 'temp', temp)
-                print( 'avg_int_lvls', avg_int_lvls)
-                print( 'shape( avg_int_lvls)', shape( avg_int_lvls))
-                print( 'shape( aaseries)', shape( aaseries))
-                print( 'shape( temp)', shape( temp))
-                #sys.exit()
-            
-            del temp
-            
-
-            #aaseries = (aaseries.T - avg_int_lvls).T
-            
-            if( False):
-                # only for debugging
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.show()
-                sys.exit()
-            
-            
-            D = 40.0 # dezibel decay over half of window length
-            #taplen =  orgStartInd + ( max( shape( aaseries)) - orgEndInd + 1) + 2
-            taplen = 2* orgStartInd + 1
-            if( self.debug):
-                print( 'taplen is: {}'.format( taplen))
-            tauval = float( taplen)/2.0 * 8.69/ D # https://en.wikipedia.org/wiki/Window_function from Exponential or Poisson window
-            #taper = exponential( taplen, tau = tauval)
-            #if( np.isrealobj(avg_int_lvls)):
-            taper = parzen( taplen)
-            #elif( np.iscomplexobj(avg_int_lvls)):
-            #    taper = parzen( taplen, dtype = complex)
-            maxind = argmax( taper)
-            halftplen = int( floor( max( shape( taper))/2.0))
-            
-            #######
-            # REMOVE TREND AT BEGINING
-            #######
-            trendind = [0, orgStartInd]
-            if( self.debug):
-                print( 'trendind is:\t{}'.format( trendind))
-                print( 'shape of aaseries is:\t{}'.format( np.shape( aaseries)))
-                print( 'M is:\t{}'.format( M))
-                print( '[M,N][not self.axis] is:\t{}'.format( [M,N][not self.axis]))
-            if( self.axis == 1):
-                if( np.isrealobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( columns, 1 + trendind[-1] - trendind[0]))
-                elif( np.iscomplexobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( columns, 1 + trendind[-1] - trendind[0]), dtype = complex)
-            elif( self.axis == 0):
-                if( np.isrealobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( 1 + trendind[-1] - trendind[0], columns))
-                elif( np.iscomplexobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( 1 + trendind[-1] - trendind[0], columns), dtype = complex)
-            #trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-            if( self.debug):
-                print( 'trendfct is:\t{}'.format( trendfct))
-                print( 'shape of trendfct is:\t{}'.format( np.shape( trendfct)))
-                #print( 'aaseries[ :, trendind]', aaseries[ :, trendind])
-                #print( 'np.shape( aaseries[ :, trendind])', np.shape( aaseries[ :, trendind]))
-            if( self.axis == 1):
-                for k, a in enumerate( (aaseries[ :, trendind].T ).T): #  - aaseries[:,trendind[-1]]
-                    if( debug):
-                        print( 'atseries[trendind]', atseries[trendind])
-                        print( '[avg_int_lvls[k], 0.0]', [avg_int_lvls[k], 0.0])
-                        #print( 'len( atseries)', len( atseries))
-                        #print( 'len( aaseries)', len( aaseries))
-                        import matplotlib.pyplot as plt
-                        plt.plot( atseries)
-                        plt.grid( which = 'both')
-                        plt.show()
-                    polynom = polyfit( atseries[trendind], [avg_int_lvls[k], 0.0], 1, rcond = power( 10.0, -40.0))
-                    trendfct[k, :] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])# + avg_int_lvls[k]
-            elif( self.axis == 0):
-                for k, a in enumerate( (aaseries[ trendind, :] )): #  - aaseries[:,trendind[-1]]
-                    #print( 'avg_int_lvls[k]', avg_int_lvls[k])
-                    #print( 'atseries[trendind[0]:trendind[-1] + 1]', atseries[trendind[0]:trendind[-1] + 1])
-                    #print( 'np.shape( atseries[trendind[0]:trendind[-1] + 1])', np.shape( atseries[trendind[0]:trendind[-1] + 1]))
-                    polynom = polyfit( atseries[trendind], [avg_int_lvls[k], 0.0], 1, rcond = power( 10.0, -40.0))
-                    trendfct[:, k] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])# + avg_int_lvls[k]
-            if( self.debug):
-                print( 'shape of trendfct is: {}'.format( shape( trendfct)))
-                print( 'np.shape( aaseries[trendind[0]:trendind[-1] + 1, :])', np.shape( aaseries[trendind[0]:trendind[-1] + 1, :]))
-            #sys.exit()
-            #for f,g in zip( trendind, trendfct):
-            #    print( 'trendfct[{}] is: {}'.format( f, g[f - 1]))
-            if( self.axis == 1):
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] - trendfct
-                #print( 'aaseries after removal of beginings trend: {}'.format( aaseries[:,0:orgStartInd]))
-                #aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:halftplen + 1] # TAPERING
-                try:
-                    aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:maxind] # TAPERING
-                except:
-                    aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:maxind + 1] # TAPERING
-            elif( self.axis == 0):
-                aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] - trendfct
-                #print( 'aaseries after removal of beginings trend: {}'.format( aaseries[:,0:orgStartInd]))
-                #aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:halftplen + 1] # TAPERING
-                try:
-                    aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] * taper[:maxind] # TAPERING
-                except:
-                    aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] * np.atleast_2d( taper[:maxind + 1]).T # TAPERING
-            
-            G, H = shape(aaseries) # dimensions of three_aseries
-            minDim, maxDim = [ argmin( [G, H]), argmax( [G, H])]
-            pow2_length = [ G, H][self.axis]
-            pow2_columns = [ G, H][not self.axis]
-            
-            if( False):
-                # only for debugging
-                import matplotlib
-                matplotlib.use('TkAgg')
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                #plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                plt.plot( atseries, aaseries.T[:,k], 'r')
-                #plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.plot( atseries[trendind[0]:trendind[-1] + 1], trendfct[k,:], 'b')
-                plt.show()
-                sys.exit()
-            
-            #######
-            # REMOVE TREND AT ENDING
-            #######
-            #trendind = [ orgEndInd - 2, pow2_length - 1]
-            trendind = [ orgEndInd, pow2_length - 1]
-            if( self.debug):
-                print( 'orgEndInd:{}\npow2_length:{}\nM:{}'.format( orgEndInd, pow2_length, M))
-            #trendind = [ orgEndInd -3, pow2_length - 1]
-            if( self.axis == 1):
-                if( np.isrealobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( pow2_columns, 1 + trendind[-1] - trendind[0]))
-                elif( np.iscomplexobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( pow2_columns, 1 + trendind[-1] - trendind[0]), dtype = complex)
-                #trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-                for k, a in enumerate( (aaseries[:, trendind].T ).T):
-                    polynom = polyfit( atseries[trendind], [0.0, avg_int_lvls[k]], 1, rcond = power( 10.0, -40.0))
-                    trendfct[k, :] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])
-                #print( 'shape of trendfct is: {}'.format( shape( trendfct)))
-                #for a, f,g in zip( aaseries, trendind, trendfct):
-                #    print( 'aaseries[{}] trendfct[{}] is: {}'.format( a[f], f, g[f - 1 - orgEndInd]))
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] - trendfct
-            elif( self.axis == 0):
-                if( np.isrealobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( 1 + trendind[-1] - trendind[0], pow2_columns))
-                elif( np.iscomplexobj(avg_int_lvls)):
-                    #temp = np.zeros( np.shape( chgData))
-                    trendfct = zeros( ( 1 + trendind[-1] - trendind[0], pow2_columns), dtype = complex)
-                #trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-                for k, a in enumerate( (aaseries[trendind, ]).T):
-                    polynom = polyfit( atseries[trendind], [0.0, avg_int_lvls[k]], 1, rcond = power( 10.0, -40.0))
-                    trendfct[:, k] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])
-                #print( 'shape of trendfct is: {}'.format( shape( trendfct)))
-                #for a, f,g in zip( aaseries, trendind, trendfct):
-                #    print( 'aaseries[{}] trendfct[{}] is: {}'.format( a[f], f, g[f - 1 - orgEndInd]))
-                aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] - trendfct
-            #print( 'aaseries after removal of endings trend: {}'.format( aaseries[:,trendind[0]:trendind[-1]]))
-            #aaseries[:,trendind[0]:trendind[-1]] = aaseries[:,trendind[0]:trendind[-1]] * taper[halftplen + 1::] # TAPERING
-            #print( 'trendind[0]:trendind[-1] is: {} : {}\n trendind[-1] - trendind[0] is: {}'.format( trendind[0], trendind[-1], trendind[-1] - trendind[0]))
-            #print( 'shape of taper[maxind::] is: {}'.format( shape( taper[maxind::])))
-            #try:
-            #    aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[maxind + 1::] # TAPERING
-            #except:
-            #    aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[maxind + 2::] # TAPERING
-            #try:
-            if( self.debug):
-                print( 'aaseries[:,trendind[0]:trendind[-1] + 1]', aaseries[:,trendind[0]:trendind[-1] + 1])
-                print( 'aaseries[trendind[0]:trendind[-1] + 1, :]', aaseries[trendind[0]:trendind[-1] + 1, :])
-                print( 'taper[ -(trendind[-1] - trendind[0]) - 1::]', taper[ -(trendind[-1] - trendind[0]) - 1::])
-                print( 'np.shape( aaseries[:,trendind[0]:trendind[-1] + 1])', np.shape( aaseries[:, trendind[0]:trendind[-1] + 1]))
-                print( 'np.shape( aaseries[trendind[0]:trendind[-1] + 1, :])', np.shape( aaseries[trendind[0]:trendind[-1] + 1, :]))
-                print( 'np.shape( taper[ -(trendind[-1] - trendind[0]) - 1::])', np.shape( taper[ -(trendind[-1] - trendind[0]) - 1::]))
-            if( self.axis == 1):
-                aaseries[ :, trendind[0]:trendind[-1] + 1] = aaseries[ :, trendind[0]:trendind[-1] + 1] * taper[ -( 1 + trendind[-1] - trendind[0])::] # TAPERING
-            elif( self.axis == 0):
-                aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] * np.atleast_2d( taper[ -( 1 + trendind[-1] - trendind[0])::]).T # TAPERING
-                #aaseries[trendind[0]:trendind[-1] + 1, :] = aaseries[trendind[0]:trendind[-1] + 1, :] * np.atleast_2d( taper[maxind::]).T # TAPERING
-                #taper[:maxind + 1]
-            #except:
-            #    aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[maxind + 2::] # TAPERING
+        Klassen-Wrapper um field_augment (gleiche Signatur wie bisher).
     
-            
-            #aaseries = (aaseries.T + avg_int_lvls).T
-            
-            
-            if( self.debug):
-                # only for debugging
-                import matplotlib
-                matplotlib.use('TkAgg')
-                import matplotlib.pyplot as plt 
-                import sys
-                #k = 2
-                k = 0
-                #plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                if( self.axis == 1):
-                    plt.plot( atseries, aaseries.T[:,k], 'r')
-                    #plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                    plt.plot( atseries[trendind[0]:trendind[-1] + 1], trendfct[k,:], 'b')
-                    plt.plot( atseries[trendind[0]+1:trendind[-1]], taper[maxind::]* np.max( trendfct[k,:]), 'g')
-                elif( self.axis == 0):
-                    plt.plot( atseries, aaseries.T[k,:], 'r')
-                    #plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                    plt.plot( atseries[trendind[0]:trendind[-1] + 1], trendfct[:,k], 'b')
-                    #plt.plot( atseries[trendind[0]:trendind[-1] + 1], taper[maxind + 1::]*max( trendfct[:,k]), 'g')                    
-                plt.show()
-                #sys.exit()
-            
-            
-            #print( 'Dimensions of augmented timeseries: \n G, H:{},{}'.format( G, H ))
-            #print( 'Dimensions of augmented timeseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            #print( 'Dimensions of augmented timeseries: \n pow2_length, pow2_columns:{},{}'.format( pow2_length, pow2_columns ))
-            #print( 'sampling interval:{}'.format( dt))
-            if( self.debug):
-                print( 'length of augmented timeseries (atseries):{}'.format( max( shape( atseries))))
-            self.augt = atseries
-            if( np.argmax( np.shape( aaseries)) != self.axis):
-                self.augdata = aaseries.T
-            else:
-                self.augdata = aaseries
-            self.orgStartInd = orgStartInd
-            self.orgEndInd = orgEndInd
-            self.len = len( self.augt)
-            self.fmin = 1.0/ float( self.len)/ self.dt
-            self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)
-            if( self.debug):
-                print( 'shape of self.augt is:\t{}'.format( shape( self.augt)))
-                print( 'shape of self.augdata is:\t{}'.format( shape( self.augdata)))
-                print( 'self.orgStartInd is:\t{}'.format( self.orgStartInd))
-                print( 'self.orgEndInd is:\t{}'.format( self.orgEndInd))
-            self.taper = np.hstack( ( np.linspace(0, 1, orgStartInd), np.ones( ( orgEndInd - orgStartInd + 1, )), np.linspace(1, 0, shape( aaseries)[self.axis] - orgEndInd)))
-            self.augleng = len( atseries)
-            return atseries, aaseries, orgStartInd, orgEndInd
-        
+        Erwartet self.axis; nutzt optional self.debug und self.dt.
+        Ohne tseries wird tseries = arange( N)* self.dt verwendet (1.0, falls kein self.dt).
+        Setzt self.augt, self.augdata, self.orgStartInd, self.orgEndInd, self.len,
+        self.fmin, self.AmplitudeScale, self.taper, self.augleng.
         """
-        If the FIELDAUGMENTATION is called as an argument of another function an artificial timeseries with sampling interval of
-        1.0 second will be used
-        """
-        
-        if( len( args) == 1):
-            
-            
-            aseries = args[0]
-            
-            M, N = shape(aseries)
-            minDim, maxDim = [ argmin( [M, N]), argmax( [M, N])]
-            #length = [ M, N][maxDim]
-            length = [M, N][maxDim]
-            columns = [ M, N][minDim]
-            print( 'Dimensions of aseries: \n M, N:{},{}'.format( M, N ))
-            print( 'Dimensions of aseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            print( 'length of aseries: \n length:{}'.format( length))
-            if( self.debug):
-                print( 'shape of aseries is:\t{}'.format( shape( aseries)))
-                print( 'shape of tseries is:\t{}'.format( shape( tseries)))
-            if( M > N):
-                aseries = aseries.T # ROTATE IF aseries has more rows than columns
-            #####
-            # RECHECK DIMENSIONS
-            #####
-            M, N = shape(aseries)
-            minDim, maxDim = [ argmin( [M, N]), argmax( [M, N])]
-            length = [ M, N][maxDim]
-            columns = [ M, N][minDim]
-            #print( 'Dimensions of aseries after transposition: \n M, N:{},{}'.format( M, N ))
-            #print( 'Dimensions of aseries after transposition: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            
-            
-            ########
-            # Remove mean
-            ########
-            if( False):
-                aseries = aseries - nanmean( aseries, axis = 0).T
-            
-            
-            tseries = arange(0.0, float( N) + 1.0, 1.0)
-            
-            dt = ( tseries[-1] - tseries[0])/( float( length) - 1.0)
-            if( self.debug):
-                print( 'sampling interval:{}'.format( dt))
-                print( 'length of tseries:{}'.format( max( shape( tseries))))
-            #print( 'length of aseries:{}'.format( max( shape( aseries))))
-            
-            arev = aseries[:, ::-1] # reversed aseries for use in three_aseries
-            three_aseries = hstack(( arev, aseries[:, 1::], arev[:,1::])) # three time long amplitude-series for further processing
-            del arev
-            
-            #print( 'length of three_aseries:{}'.format( max( shape( three_aseries))))
-            
-            U, V = shape(three_aseries) # dimensions of three_aseries
-            minDim, maxDim = [ argmin( [U, V]), argmax( [U, V])]
-            three_length = [ U, V][maxDim]
-            three_columns = [ U, V][minDim]
-            atseries = tseries[0] + arange( tseries[0] - tseries[-1] , 2.0*( tseries[-1] - tseries[0]) + dt, dt)
-            #print( 'Dimensions of three_aseries: \n U, V:{},{}'.format( U, V ))
-            #print( 'Dimensions of three_aseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            #print( 'atseries is: {}'.format( atseries))
-            #print( 'tseries[-1] - tseries[0] is: {}'.format( tseries[-1] - tseries[0]))
-            #print( '2 * (tseries[-1] - tseries[0]) is: {}'.format( 2.0*( tseries[-1] - tseries[0])))
-            #print( 'length of atseries:{}'.format( max( shape( atseries))))
-            
-            if( self.debug):
-                # only for debugging
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                plt.plot( atseries, (three_aseries.T - nanmean( three_aseries, axis = 1))[:,k], 'r')
-                plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.show()
-                sys.exit()
-            
-            pow2len = int( power( 2.0, float( ceil( log2( float( length)))))) # new length multiple of power 2
-            #halfpow2len = int( float( pow2len)/2.0)
-            
-            remlen = three_length - pow2len # REMAIN LENGTH OF TIMESERIES WHICH WILL NOT BE RETURNED
-            
-            
-            firsthalfremlen = int( floor( float( remlen)/2.0))
-            secondhalfremlen = int( ceil( float( remlen)/2.0))
-            
-            
-            ######
-            # CHECK IF BOTH LENGTHS firsthalfremlen and secondhalfremlen TOGETHER ARE remlen long and correct if neccesary
-            ######
-            if( remlen != firsthalfremlen + secondhalfremlen):
-                secondhalfremlen = secondhalfremlen - 1
-                if( remlen != firsthalfremlen + secondhalfremlen):
-                    secondhalfremlen = secondhalfremlen + 2
-            if( self.debug):
-                print( 'firsthalfremlen is: {}'.format( firsthalfremlen))
-                print( 'secondhalfremlen is: {}'.format( secondhalfremlen))
-                print( 'remlen is: {}'.format( remlen))
-                print( 'three_length - secondhalfremlen is: {}'.format( three_length - secondhalfremlen))
-            #aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:]#  CUT augmented timeseries so that it is as long as aaseries in the end
-            aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:]#  CUT augmented timeseries so that it is as long as aaseries in the end
-            orgStartInd, orgEndInd = int( length) - ( firsthalfremlen + 1), int( 2*length - 1) - ( firsthalfremlen) # REMEMBER indices of original timestamps tseries[0] and tseries[-1] in atseries 
-            #orgStartInd, orgEndInd = int( length) - ( firsthalfremlen + 1), int( 2* length -1) - ( firsthalfremlen) # REMEMBER indices of original timestamps tseries[0] and tseries[-1] in atseries 
-            if( max( shape( aaseries)) != pow2len): # only if i'm completedly confused
-                aaseries = three_aseries[:, firsthalfremlen + 1:firsthalfremlen + 2 + pow2len:]
-            atseries = atseries[firsthalfremlen + 1:firsthalfremlen + 1 + pow2len:] # CUT augmented timeseries so that it is as long as aaseries in the end
-            #print( 'atseries is: {}'.format( atseries))
-            #print( 'shape of atseries is: {}'.format( shape( atseries)))
-            #print( 'aaseries is: {}'.format( aaseries))
-            #print( 'shape of aaseries is: {}'.format( shape( aaseries)))
-            ####
-            # detrending boundary timeranges
-            ####
-            temp = vstack( ( aaseries[:,0], aaseries[:,-1])).T
-            #print( 'shape of temp is: \n:{}'.format( shape( temp) ))
-            avg_int_lvls = nanmean( temp, axis = 1) 
-            del temp
-            
-            #aaseries = (aaseries.T - avg_int_lvls).T
-            
-            if( self.debug):
-                # only for debugging
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.show()
-                sys.exit()
-            
-            
-            D = 40.0 # dezibel decay over half of window length
-            taplen =  orgStartInd + ( max( shape( aaseries)) - orgEndInd + 1) + 2
-            if( self.debug):
-                print( 'taplen is: {}'.format( taplen))
-            tauval = float( taplen)/2.0 * 8.69/ D # https://en.wikipedia.org/wiki/Window_function from Exponential or Poisson window
-            #taper = exponential( taplen, tau = tauval)
-            #if( np.isrealobj(avg_int_lvls)):
-            taper = parzen( taplen)
-            #elif( np.iscomplexobj(avg_int_lvls)):
-            #taper = parzen( taplen, dtype = complex)
-            #taper = parzen( taplen)
-            maxind = argmax( taper)
-            halftplen = int( floor( max( shape( taper))/2.0))
-            
-            #######
-            # REMOVE TREND AT BEGINING
-            #######
-            trendind = [0, orgStartInd]
-            if( np.isrealobj(avg_int_lvls)):
-                #temp = np.zeros( np.shape( chgData))
-                trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-            elif( np.iscomplexobj(avg_int_lvls)):
-                #temp = np.zeros( np.shape( chgData))
-                trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]), dtype = complex)
-            #trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-            for k, a in enumerate( (aaseries[:, trendind].T ).T): #  - aaseries[:,trendind[-1]]
-                polynom = polyfit( atseries[trendind], [avg_int_lvls[k], 0.0], 1, rcond = power( 10.0, -40.0))
-                trendfct[k, :] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])# + avg_int_lvls[k]
-            #print( 'shape of trendfct is: {}'.format( shape( trendfct)))
-            #for f,g in zip( trendind, trendfct):
-            #    print( 'trendfct[{}] is: {}'.format( f, g[f - 1]))
-            aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] - trendfct
-            #print( 'aaseries after removal of beginings trend: {}'.format( aaseries[:,0:orgStartInd]))
-            #aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:halftplen + 1] # TAPERING
-            try:
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:maxind] # TAPERING
-            except:
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[:maxind + 1] # TAPERING
-            
-            G, H = shape(aaseries) # dimensions of three_aseries
-            minDim, maxDim = [ argmin( [G, H]), argmax( [G, H])]
-            pow2_length = [ G, H][maxDim]
-            pow2_columns = [ G, H][minDim]
-            
-            if( self.debug):
-                # only for debugging
-                import matplotlib
-                matplotlib.use('TkAgg')
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                #plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                plt.plot( atseries, aaseries.T[:,k], 'r')
-                #plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.plot( atseries[trendind[0]:trendind[-1] + 1], trendfct[k,:], 'b')
-                plt.show()
-                sys.exit()
-            
-            #######
-            # REMOVE TREND AT ENDING
-            #######
-            trendind = [ orgEndInd - 2, pow2_length - 1]
-            #trendind = [ orgEndInd -3, pow2_length - 1]
-            if( np.isrealobj(avg_int_lvls)):
-                #temp = np.zeros( np.shape( chgData))
-                trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-            elif( np.iscomplexobj(avg_int_lvls)):
-                #temp = np.zeros( np.shape( chgData))
-                trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]), dtype = complex)
-            #trendfct = zeros( ( M, 1 + trendind[-1] - trendind[0]))
-            for k, a in enumerate( (aaseries[:, trendind].T ).T):
-                polynom = polyfit( atseries[trendind], [0.0, avg_int_lvls[k]], 1, rcond = power( 10.0, -40.0))
-                trendfct[k, :] = polyval( polynom, atseries[trendind[0]:trendind[-1] + 1])
-            #print( 'shape of trendfct is: {}'.format( shape( trendfct)))
-            #for f,g in zip( trendind, trendfct):
-            #    print( 'trendfct[{}] is: {}'.format( f, g[f - 1 - orgEndInd]))
-            aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] - trendfct
-            #print( 'aaseries after removal of endings trend: {}'.format( aaseries[:,trendind[0]:trendind[-1]]))
-            #aaseries[:,trendind[0]:trendind[-1]] = aaseries[:,trendind[0]:trendind[-1]] * taper[halftplen + 1::] # TAPERING
-            #print( 'trendind[0]:trendind[-1] is: {} : {}\n trendind[-1] - trendind[0] is: {}'.format( trendind[0], trendind[-1], trendind[-1] - trendind[0]))
-            #print( 'shape of taper[maxind::] is: {}'.format( shape( taper[maxind::])))
-            try:
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[maxind + 1::] # TAPERING
-            except:
-                aaseries[:,trendind[0]:trendind[-1] + 1] = aaseries[:,trendind[0]:trendind[-1] + 1] * taper[maxind + 2::] # TAPERING
+        cls_dt = getattr( self, 'dt', None)
+        atseries, aaseries, orgStartInd, orgEndInd, info = field_augment(
+            *args, axis = self.axis, dt = cls_dt,
+            debug = getattr( self, 'debug', False), return_info = True)
     
-            
-            #aaseries = (aaseries.T + avg_int_lvls).T
-            
-            
-            if( self.debug):
-                # only for debugging
-                import matplotlib
-                matplotlib.use('TkAgg')
-                import matplotlib.pyplot as plt 
-                import sys
-                k = 2
-                k = 2
-                #plt.plot( atseries, (aaseries.T - nanmean( aaseries[:, orgStartInd: orgEndInd], axis = 1))[:,k], 'r')
-                plt.plot( atseries, aaseries.T[:,k], 'r')
-                #plt.plot( tseries, (aseries.T - nanmean( aseries, axis = 1))[:,k], 'g')
-                plt.plot( atseries[trendind[0]:trendind[-1] + 1], trendfct[k,:], 'b')
-                plt.plot( atseries[trendind[0]:trendind[-1] + 1], taper[maxind + 1::]*max( trendfct[k,:]), 'g')
-                plt.show()
-                sys.exit()
-            
-            
-            #print( 'Dimensions of augmented timeseries: \n G, H:{},{}'.format( G, H ))
-            #print( 'Dimensions of augmented timeseries: \n minDim, maxDim:{},{}'.format( minDim, maxDim ))
-            #print( 'Dimensions of augmented timeseries: \n pow2_length, pow2_columns:{},{}'.format( pow2_length, pow2_columns ))
-            #print( 'sampling interval:{}'.format( dt))
-            if( self.debug):
-                print( 'length of augmented timeseries (atseries):{}'.format( max( shape( atseries))))
-            self.augt = atseries
+        if( cls_dt is None):
+            self.dt = info['dt']
+        elif( not np.isclose( cls_dt, info['dt'])):
+            warnings.warn( 'FIELDAUGMENT: self.dt ({}) weicht vom Abtastintervall aus tseries '
+                           '({}) ab; fmin wird mit self.dt berechnet.'.format( cls_dt, info['dt']))
+    
+        self.augt = atseries
+        # bisheriges Verhalten beibehalten (siehe Hinweis im Review)
+        if( aaseries.ndim == 2 and np.argmax( np.shape( aaseries)) != self.axis):
             self.augdata = aaseries.T
-            self.orgStartInd = orgStartInd
-            self.orgEndInd = orgEndInd
-            self.len = len( self.augt)
-            self.fmin = 1.0/ float( self.len)/ self.dt
-            self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)
-            if( self.debug):
-                print( 'shape of self.augt is:\t{}'.format( shape( self.augt)))
-                print( 'shape of self.augdata is:\t{}'.format( shape( self.augdata)))
-                print( 'self.orgStartInd is:\t{}'.format( self.orgStartInd))
-                print( 'self.orgEndInd is:\t{}'.format( self.orgEndInd))
-                
-            self.taper = np.hstack( ( np.linspace(0, 1, orgStartInd), np.ones( ( orgEndInd - orgStartInd + 1, )), np.linspace(1, 0, shape( aaseries)[self.axis] - orgEndInd)))
-            self.augleng = len( atseries)
-            return atseries, aaseries.T, orgStartInd, orgEndInd
-    
-    
+        else:
+            self.augdata = aaseries
+        self.orgStartInd = orgStartInd
+        self.orgEndInd = orgEndInd
+        self.len = len( self.augt)
+        self.fmin = 1.0/ float( self.len)/ self.dt
+        self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)
+        self.taper = info['weights']
+        self.AugPowerWeights = info['power_weights']   # FIX (Review 4): fuer WindowScale
+        self.augleng = len( atseries)
+        return atseries, aaseries, orgStartInd, orgEndInd
     
     
     
     def __myFFTproc__( self):
+        self._Ret2OldDone = False   # neuer Durchlauf -> __Ret2OldLen__ darf wieder laufen
         if( self.despike):
-            print( 'Despiking data...')
+            if( self.debug): print( 'Despiking data...')   # Review 5: nur mit debug
             self.DeSpike()
             self.data, changeind = self.despdata, self.newchgind
             if( self.debug):
                 plt.close()
                 plt.plot( self.t, self.data.T, alpha = 0.2, label = 'self.data after DeSpike routine')
                 plt.show()
-                #sys.exit()
+
+        # Zeitachse fuer numpy-Operationen: bei 1D-Daten immer 0
+        # (nanmean/fft mit axis = 1 auf einer 1D-Reihe -> AxisError)
+        tax = self.axis if( self.data.ndim == 2) else 0
+
+        ######################################################################
+        # FRAGE 1 (Review) - geloest:
+        # Mittelwert wird IMMER abgezogen (mit und ohne Augmentation):
+        #   - aug = False: kein DC-Leakage durch das Hann-Fenster
+        #   - aug = True : unveraendert wie bisher
+        # Rueckaddieren erfolgt beim Ruecktransformieren (__Ret2OldLen__) mit
+        # dem Filterwert bei f = 0:  filtdata += self.avg * H( 0)
+        # (Tiefpass: H( 0) = 1 -> DC bleibt; Hoch-/Bandpass: H( 0) = 0 -> DC weg)
+        ######################################################################
+        self.avg = np.nanmean( self.data, axis = tax, keepdims = True)
         if( self.aug):
             """ if there is some field augmentation applied"""
-            #self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.FIELDAUGMENT( self.t, self.data)
-            self.avg = np.nanmean( self.data, axis = self.axis)
-            if( self.axis == 0):
-                self.avg = np.atleast_2d( self.avg)
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-            if( self.axis == 1):
-                #self.FIELDAUGMENT( self.t, self.data.T - self.avg)
-                self.avg = np.atleast_2d( self.avg).T
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-                #self.augdata = self.augdata.T
-            print( '\n\nField augmentation successfully applied')
+            self.FIELDAUGMENT( self.t, self.data - self.avg)
+            if( self.debug): print( '\n\nField augmentation successfully applied')   # Review 5: nur mit debug
         else:
             """ if there is no field augmentation applied"""
-            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.t, self.data, 0, self.shape[self.axis] - 1
+            # orgEndInd EXKLUSIV, Slice [orgStartInd:orgEndInd]
+            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = \
+                self.t, self.data - self.avg, 0, np.shape( self.data)[tax]
         if( self.debug):
             print( 'shape of self.t is:\t{}'.format( np.shape( self.t)))
             print( 'shape of self.augt is:\t{}'.format( np.shape( self.augt)))
             print( 'shape of self.augdata is:\t{}'.format( np.shape( self.augdata)))
             print( 'self.orgStartInd is:\t{}'.format( self.orgStartInd))
             print( 'self.orgEndInd is:\t{}'.format( self.orgEndInd))
-            #sys.exit()
+
         """
-        
         derive frequency axis cause field-augmentation has to be concerned
-        
         """
-        
         self.len = np.shape( self.augt)[0]
         self.fnyq = 1.0/ 2.0/ self.dt
+        self.fmin = 1.0/ float( self.len)/ self.dt   # Frequenzaufloesung, bleibt IMMER eine Frequenz
         if( self.debug):
             print( 'self.len is: {}'.format( self.len))
-        self.fmin = 1.0/ float( self.len)/ self.dt
-        
-        if( self.debug):
             print( 'self.fmin is: {}'.format( self.fmin))
         self.__faxis__()
-        self.fmin = np.min( self.faxis[self.posind])
+        ######################################################################
+        # FRAGE 2 (Review) - geloest:
+        # self.fmin wird NICHT mehr mit min( faxis[posind]) ueberschrieben.
+        # Frequenzachse: identisch mit 1/( len* dt) -> Zeile war ueberfluessig.
+        # Periodenachse: Wert ist die kleinste Periode (2* dt) -> eigenes Attribut.
+        ######################################################################
+        self.faxis_min = np.min( self.faxis[self.posind])  # kleinste Frequenz bzw. Periode der Achse
         if( self.debug):
-            print( 'self.fmin is: {}'.format( self.fmin))
-            #sys.exit()
-        if( False):
-            if( self.PeriodAxis):
-                #self.faxis = 1.0/ np.hstack( ( np.arange( -self.fnyq - self.fmin,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                self.faxis = 1.0/ np.arange( -self.fnyq, self.fnyq, self.fmin)
-                self.posind = np.argwhere( self.faxis >= 1.0/ self.fnyq).flatten()
-                self.negind = np.argwhere( self.faxis <= -1.0/ self.fnyq).flatten()
-            else:
-                #self.faxis = np.hstack( ( np.arange( -self.fnyq - self.fmin,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                self.faxis = np.arange( -self.fnyq, self.fnyq, self.fmin)
-                if( self.debug):
-                    print( 'self.faxis is: {}'.format( self.faxis))
-                    print( 'shape of self.faxis is: {}'.format( np.shape( self.faxis)))
-                a = self.faxis >= self.fmin
-                b = self.faxis <= self.fnyq
-                c = self.faxis <= -self.fmin
-                d = self.faxis >= -self.fnyq
-                if( self.debug):
-                    print( '\na\t=\t{}\nb\t=\t{}\nc\t=\t{}\nd\t=\t{}'.format( a, b, c, d))
-                    print( '\nself.faxis[2050]\t=\t{}'.format( self.faxis[2050]))
-                if( self.debug):
-                    print( 'shape of original timeseries posind: {}'.format( np.shape( self.posind)))
-                self.posind = np.argwhere( a & b).flatten()#[0]
-                self.negind = np.argwhere( c & d).flatten()#[0]
-                if( self.debug):
-                    print( 'shape of aufgmented posind: {}'.format( np.shape( self.posind)))
-                    #sys.exit()
-            if( self.debug):
-                print( 'self.faxis, self.posind, self.negind are:\n{},\n{},\n{}'.format( self.faxis, self.posind, self.negind))
-        
-        #N = np.shape( self.augt)[0]
+            print( 'self.faxis_min is: {}'.format( self.faxis_min))
+
+        ######################################################################
+        # FRAGE 3 (Review) - geloest:
+        # Fensterkorrektur fuer Amplitudendichte (A/sqrt( Hz)): Division durch
+        # sqrt( mean( w**2)). Ohne aug (Hann): Faktor sqrt( 0.375).
+        # Mit aug: kein Fenster, aber Energiekorrektur der Erweiterungsstuecke
+        # (siehe unten) -> Spektren mit/ohne aug vergleichbar.
+        # Hann periodisch (sym = False), passend zur DFT.
+        ######################################################################
         if( self.aug):
-            self.taper = np.ones( ( self.augleng, ))
+            taper = np.ones( ( self.len, ))
+            # Korrektur der Augmentation: die geglaetteten Erweiterungs-
+            # stuecke tragen weniger Energie als das Original (Dichte sonst ~10-16 %
+            # zu klein). Skaliert so, dass die mittlere Leistung pro Sample der
+            # augmentierten Reihe der des Originals entspricht (Parseval).
+            # FIX (Review 3): Skalierung ueber das deterministische Leistungsgewicht
+            # der Erweiterung (Parzen-Haelften) statt ueber die Energie der Daten.
+            # Die Datenenergie enthaelt auch die Trendrampe der Augmentation, die
+            # fast nur unter ~0.5 Hz liegt; die globale Korrektur hat diese Energie
+            # allen Frequenzen abgezogen (Test N = 2000: Dichte ~18 % zu klein).
+            pw = getattr( self, 'AugPowerWeights', None)
+            if( pw is not None and len( pw) == self.len):
+                self.WindowScale = np.sqrt( np.mean( np.asarray( pw, dtype = float)**2))
+            else:
+                org = self.data - self.avg
+                e_org = np.nansum( np.abs( org)**2)/ org.shape[tax]
+                e_aug = np.nansum( np.abs( self.augdata)**2)/ self.len
+                self.WindowScale = np.sqrt( e_aug/ e_org) if( e_org > 0) else 1.0
         else:
-            try:
-                tempwin = sg.windows.hanning( self.len)
-            except:
-                tempwin = sg.windows.hann( self.len)
-            self.taper = tempwin
-        
-        if( self.data.ndim == 2):
-            if( self.axis != np.max( np.shape( self.taper))):
-                self.taper = np.atleast_2d( self.taper).T
+            taper = sg.windows.hann( self.len, sym = False)
+            self.WindowScale = np.sqrt( np.mean( taper**2))
+        self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)/ self.WindowScale
+        self.TimeWindow = None if( self.aug) else taper   # fuer __myInvFFTProc__
+
+        # Fenster entlang der Zeitachse broadcasten
+        if( self.augdata.ndim == 2):
+            w = taper[:, np.newaxis] if( self.axis == 0) else taper[np.newaxis, :]
+            self.taper = np.atleast_2d( taper).T   # bisherige Form (len, 1) beibehalten
+        else:
+            w = taper
+            self.taper = taper
         if( self.debug):
             print( 'shape of self.taper is:\t{}'.format( np.shape( self.taper)))
-        if( self.axis == 0):
-            dummy = ( self.augdata * self.taper) # tapering
-        elif( self.axis == 1):
-            dummy = ( self.augdata.T * self.taper).T # tapering
-        #dummy = self.augdata
+        dummy = self.augdata* w # tapering
         if( self.debug):
-            print( 'shape of product of self.augdata and self.taper is:\t{}'.format( np.shape( dummy)))
+            print( 'shape of product of self.augdata and taper is:\t{}'.format( np.shape( dummy)))
             print( 'shape of self.data:\t{}'.format( np.shape( self.data)))
-        self.fdata = fft.fft( dummy, axis = self.axis)* self.AmplitudeScale # * np.sqrt( self.fmin* self.dt**2.0) # Scaling with np.sqrt( self.fmin* self.dt**2.0) to ensure unit of A/sqrt( Hz)
-        #self.fdata = fft.fft( dummy, axis = self.axis) * np.sqrt( self.fmin* self.dt)
-        self.fdata = fft.fftshift( self.fdata, axes = self.axis)
-        if( np.argmax( np.shape( self.fdata)) != np.argmax( np.shape( self.data))):
-            print( 'np.shape( self.fdata)', np.shape( self.fdata))
-            print( 'np.shape( self.data)', np.shape( self.data))
-            #sys.exit()
-            self.fdata = self.fdata.T
-            print( 'np.shape( self.fdata) transposed: ', np.shape( self.fdata))
-            #sys.exit()
+
+        self.fdataFFT = fft.fft( dummy, axis = tax)* self.AmplitudeScale # Einheit A/sqrt( Hz)
+        self.fdataFFT = fft.fftshift( self.fdataFFT, axes = tax)
+        # FIX (Review): fft aendert die Orientierung nicht. Die fruehere
+        # argmax( shape)-Abfrage hat z.B. bei axis = 1 und 700 Reihen x 500 Samples
+        # (augmentiert 700 x 1024) faelschlich transponiert.
+        assert( np.shape( self.fdataFFT) == np.shape( self.augdata))
         if( self.debug):
-            print( 'shape of self.fdata is:\t{}'.format( np.shape( self.fdata)))
+            print( 'shape of self.fdataFFT is:\t{}'.format( np.shape( self.fdataFFT)))
             print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            if( self.axis == 0):
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdata[self.posind, :]))
+            if( self.fdataFFT.ndim == 1):
+                plt.loglog( self.faxis[self.posind], np.abs( self.fdataFFT[self.posind]))
+            elif( self.axis == 0):
+                plt.loglog( self.faxis[self.posind], np.abs( self.fdataFFT[self.posind, :]))
             elif( self.axis == 1):
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdata[:, self.posind]).T)
+                plt.loglog( self.faxis[self.posind], np.abs( self.fdataFFT[:, self.posind]).T)
             plt.grid(True)
             plt.show()
         if( self.aug):
             self.taper = self.taper[self.orgStartInd: self.orgEndInd]
-        #sys.exit()
-        return #self.faxis, self.fdata
+        return
     
     
     
+    ##########################################################################
+    # SSA (Singular Spectrum Analysis) im Spektralbereich
+    #
+    # Ziel von SSAFilterSpec: hervorstehende Peaks und ihre Oberwellen auf die
+    # Grundharmonische reduzieren (f0 bleibt, 2 f0, 3 f0, ... werden auf den
+    # Rauschuntergrund abgesenkt). Alle anderen Spektralanteile bleiben
+    # unveraendert, die Ruecktransformation ist direkt mit self.data vergleichbar.
+    #
+    # Ablauf in SSAFilterSpec (mode = 'fundamental' / 'remove' / 'extract'):
+    #   1. nur f >= 0 (bei reellen Daten), Betrag |X| und Phase getrennt
+    #   2. Untergrund (Rauschboden) des log-Betragsspektrums: gleitender Median,
+    #      geglaettet mit SSA (fuehrende Komponenten = Trend)
+    #   3. Peaks = Bins, die um peak_db ueber dem Untergrund liegen
+    #   4. Oberwellenreihen bilden: aufsteigend je Peak als Kandidat f0, Peaks bei
+    #      k* f0 (k >= 2) mit Toleranz zuordnen; f0 per Least Squares nachfuehren
+    #      (oder f0 vorgeben, auch als Liste)
+    #   5. Bereich jeder Oberwelle (bis der Peak in den Untergrund faellt) auf den
+    #      Untergrundbetrag setzen, ORIGINALPHASE behalten
+    #   6. negative Frequenzen konjugiert gespiegelt -> reelle Zeitreihe
+    #   7. Ruecktransformation wie bei den anderen Filtern -> filtdataSSA
+    #      (__Ret2OldLen__ schneidet aus und addiert den Mittelwert wieder)
+    #
+    # FIX (Review 2): Die fruehere Variante hat SSA-Komponenten des Betrags-
+    # spektrums ueber die Periode ihres Eigenvektors als "Oberwelle" markiert.
+    # Bei realen Spektren trifft das Kriterium |q* f0bins - m| <= tol fuer
+    # beliebig grosse m auf rund 20 % ALLER Komponenten zu (Rauschen, Trend),
+    # deren Rekonstruktion wurde abgezogen -> breitbandige Daempfung um einige dB,
+    # waehrend die Peaks nur um ~30 % sanken und f0 selbst mit entfernt wurde.
+    ##########################################################################
+
     def GenerateHankel( self, Series, L):
+        """Trajektorienmatrix L x ( N - L + 1)."""
         r = Series[ L - 1:]
         HankelMatrix = hankel( Series[ :L], r)
         return HankelMatrix
+
     
-    
-    
-    def diagonalAvageredArray( self, H_matrix):
+
+    def diagonalAveragedArray( self, H_matrix):
         """
-        Vectorized anti-diagonal averaging for both Real and Complex Hankel matrices.
-        Eliminates loops and prevents dtype casting errors.
-        according to Google-Gemini:
-            https://share.google/aimode/nW2JDRhPPGlVsKeD8
+        Vektorisierte Mittelung ueber die Antidiagonalen (Hankelisierung) fuer
+        reelle und komplexe Matrizen. Laenge des Ergebnisses: L + K - 1.
+        Reelle Eingabe -> reelle Ausgabe.
         """
         L, K = H_matrix.shape
-        
-        # 1. Create coordinate grids and flatten indices
         i, j = np.ogrid[:L, :K]
-        indices = (i + j).ravel()
+        indices = ( i + j).ravel()
         flat_H = H_matrix.ravel()
-        
-        # 2. Count the occurrences of each 1D index
-        counts = np.bincount(indices)
-        
-        # 3. Handle complex data by splitting real and imaginary parts
-        sum_real = np.bincount(indices, weights=flat_H.real)
-        sum_imag = np.bincount(indices, weights=flat_H.imag)
-        
-        # 4. Recombine into a complex array and divide by counts
-        return (sum_real + 1j * sum_imag) / counts
+        counts = np.bincount( indices)
+        sum_real = np.bincount( indices, weights = flat_H.real)
+        if( np.iscomplexobj( H_matrix)):
+            sum_imag = np.bincount( indices, weights = flat_H.imag)
+            return ( sum_real + 1j* sum_imag)/ counts
+        return sum_real/ counts
+
+    # alter (falsch geschriebener) Name bleibt fuer Kompatibilitaet erhalten
+    diagonalAvageredArray = diagonalAveragedArray
+
     
-    
-    
-    def ArtExtendSpec( self, FrqSeries):
-        OrgFrqSeries = np.copy( FrqSeries)
-        actlen = len( OrgFrqSeries)
-        bakactlen = np.copy( actlen)
-        
-        #ArtFaxis = fft.fftshift(fft.fftfreq(len( FrqSeries), d = self.dt))
-        ArtFaxis = fft.fftfreq( len( FrqSeries)* 2 - 1, d = self.dt).astype(np.float64) # only positive frequencies
-        ArtFaxis = ArtFaxis[ np.argwhere( ArtFaxis >= 0.0).flatten()]
-        if( self.debug):
-            print( 'ArtFaxis: {}'.format( ArtFaxis))
-            print( 'len of ArtFaxis: {}'.format( len( ArtFaxis)))
-            print( 'ArtFaxis.dtype: {}'.format( ArtFaxis.dtype))            
-            #sys.exit()
+
+    def __SSA__( self, x, L = None, rank = None, energy = None, threshold_db = None,
+                 f0bins = None, tol = 0.1):
         """
-        artifically extend the frequency-series, so that one can derive
-        a NxN-matrix of it ... extension will be removed at the end
-        
-        Zitat: Google gemini: 
-            https://share.google/aimode/Q1AZ0bTVj4VEFfX6z
-        Während die PCA im Zeitbereich empfindlich auf 
-        Phasenverschiebungen reagiert (ein verschobenes Signal wirkt 
-        wie ein anderes Muster), ist die FFT (bzw. das 
-        Amplitudenspektrum) phaseninvariant. Die PCA auf der FFT 
-        findet daher: Wiederkehrende Akkorde oder Klangfarben: Wenn 
-        Ihr Signal ein System ist, das in verschiedenen Fenstern immer 
-        wieder dieselbe Kombination von Frequenzen erzeugt (z.B. ein 
-        Grundton mit bestimmten Oberschwingungen), erkennt die PCA 
-        diese Kombination als einen einzigen Eigenvektor. Spektrale 
-        Texturen: Sie finden Muster, die über das gesamte Frequenzband 
-        verteilt sind, aber immer gemeinsam auftreten (z.B. das 
-        spezifische Frequenzprofil eines Maschinenschadens).
-        
+        SSA einer 1D-Reihe x.
+
+        L            ... Fensterlaenge (Default: min( N//2, 1024)); fuer Oberwellen
+                         muss L deutlich groesser als f0bins sein (>= 2-3 Perioden)
+        Auswahl der Komponenten (erste zutreffende Regel):
+          rank         ... die ersten 'rank' Komponenten
+          energy       ... so viele, bis Anteil sum( s**2) >= energy (z.B. 0.99)
+          threshold_db ... 20* log10( s/ s_max) >= threshold_db
+                           (Default -80 dB = bisheriges log10( s/ s_max) >= -4)
+        f0bins       ... Oberwellenabstand in Bins; markiert innerhalb der Auswahl
+                         die Komponenten, deren Eigenvektor-Periode ~ f0bins/ m ist
+        tol          ... zulaessige Abweichung in Vielfachen der Grundfrequenz
+                         ( |q* f0bins - m| <= tol)
         """
-        n = 2
-        #print( 'np.sqrt( float( actlen)): {}'.format( np.sqrt( float( actlen))))
-        while( np.mod( float( actlen), np.sqrt( actlen)) != 0):
-            if( self.debug):
-                print( 'shape of FrqSeries: {}'.format( np.shape( FrqSeries)))
-            FrqSeries = np.hstack( (FrqSeries, FrqSeries[-n:-n+1]))
-            #FrqSeries = np.hstack( ( FrqSeries[n-1:n], FrqSeries))
-            n = n + 1
-            actlen = len( FrqSeries)
-        if( self.debug):
-            print( 'shape of FrqSeries after artificial extension: {}'.format( np.shape( FrqSeries)))
-        
-        SqrtLen = int( np.floor( np.sqrt( float( actlen))))
-        
-        
-        
-        """
-        Reshape to square array but care for multiples of fundamental mode
-        frequency
-        """
-        #NSer = []
-        #Nfaxis = []
-        #o = 0
-        
-        #nonzerocond = ArtFaxis# != 0.0
-        #nonzeroind = np.argwhere( nonzerocond).flatten()
-        myAx = ArtFaxis#[nonzeroind]
-        #print( 'myAx min: {}, myAx max: {}'.format( np.min( myAx), np.max( myAx)))
-        #input()
-        #difflen = actlen - len( myAx) # length difference between artificially
-        # extended frq-series and myAx length for later usage in windowing
-        
-        #reshapedFrqSeries = FrqSeries.reshape( SqrtLen, SqrtLen)
-        
-        reshapedFrqSeries = self.GenerateHankel( FrqSeries, SqrtLen)
-        
-        
-        if( True):
-            #print("Hankel Matrix:\n", reshapedFrqSeries)
-            print( 'shape of Hankel Matrix: {}'.format( np.shape( reshapedFrqSeries)))
-        #sys.exit()
-        ApproxSerLen = int( SqrtLen** 2.0)
-        if( self.debug):
-            Nfaxis = myAx[0:bakactlen]
-            
-            NSer = self.diagonalAvageredArray( reshapedFrqSeries)#[0:bakactlen]
-            cond = np.isnan( NSer)
-            
-            NSer[ cond] = 0.0
-            print( 'NSer: {}'.format( NSer))
-            #Nfaxis, UniInd = np.unique( Nfaxis, return_index = True)
-            #NSer = np.array( NSer, dtype = complex).flatten()[UniInd]
-            print( 'shape of Nfaxis: {}'.format( np.shape( Nfaxis)))
-            print( 'shape of NSer: {}'.format( np.shape( NSer)))
-            for k, ( f, el) in enumerate( zip( Nfaxis, NSer)):
-                print( 'freq: {}, sample: {}'.format( f, el))
-                if( np.mod(k, SqrtLen) == 0):
-                    input()
-            #cond, ind = np.unique( ArtFaxis, return_index = True)
-            #print( 'every ArtFaxis is unique: {}'.format( np.all( cond)))
-            plt.loglog( Nfaxis, np.abs( NSer), alpha = 0.3, label = 'NSer')
-            plt.loglog( ArtFaxis, np.abs( OrgFrqSeries), alpha = 0.3, label = 'OrgFrqSeries')
-            #plt.plot( ArtFaxis[1:] - ArtFaxis[:-1], label = 'ArtFaxis[1:] - ArtFaxis[:-1]')
-            plt.grid( which = 'both')
-            plt.legend( loc = 'best')
-            plt.show()
-            sys.exit()
-        
-        
-        """
-        remove average mean before deriving SVD... assuming column vectors
-        """
-        if( True):
-            AvgTrend = np.nanmean( reshapedFrqSeries, axis = 0)
+        x = np.asarray( x)
+        N = len( x)
+        if( L is None):
+            L = min( N// 2, 1024)
+        L = int( np.clip( L, 2, N - 1))
+        H = self.GenerateHankel( x, L)
+        U, s, Vt = np.linalg.svd( H, full_matrices = False)
+
+        smax = np.max( s) if( s.size) else 0.0
+        if( smax == 0.0):
+            ind = np.array( [], dtype = int)
+        elif( rank is not None):
+            ind = np.arange( min( int( rank), len( s)))
+        elif( energy is not None):
+            cum = np.cumsum( s**2)/ np.sum( s**2)
+            ind = np.arange( min( np.searchsorted( cum, energy) + 1, len( s)))
         else:
-            AvgTrend = []
-            lgax = ArtFaxis
-            #plt.close()
-            #print( 'reshapedFrqSeries[:,0]', reshapedFrqSeries[:,0])
-            for k, row in enumerate( reshapedFrqSeries.T):
-                IndToTake = np.arange( k, k+SqrtLen)
-                cond = ~np.isnan( lgax[IndToTake]) & np.isfinite( lgax[IndToTake]) & ~np.isnan( row) & np.isfinite( row)
-                
-                #print( 'lgax[IndToTake]', lgax[IndToTake])
-                #print( 'row', row)
-                #input()
-                IpRow = np.polyval( np.polyfit( lgax[IndToTake][cond], row[cond], deg = 1), lgax[IndToTake])
-                AvgTrend.append( IpRow)
-                #plt.plot( lgax[IndToTake], row, label = 'row', alpha = 0.3)
-                #plt.plot( lgax[IndToTake], IpRow, label = 'IpRow', alpha = 0.3)
-                #plt.legend( loc = 'best')
-                #plt.show()
-            AvgTrend = np.array( AvgTrend)
-        
-        
-        
-        
-        FrqSeries = reshapedFrqSeries# - AvgTrend
-        del reshapedFrqSeries
-        
-        
-        
-        
-        ###
-        # Use Singular value decomposition to get the eigenvectors and values
-        ###
-        print( 'performing np.linalg.svd...')
-        vecs, vals, Vt = np.linalg.svd( FrqSeries, full_matrices=False)
-        print( 'performing np.linalg.svd...done')
-        #FrqSeries = FrqSeries + AvgTrend
-        # 4. Reconstruct (even with 100% components, this preserves phase-magnitude alignment)
-        #X_reconstructed = U @ np.diag(S) @ Vt
-        
-        
-        ###
-        # take those eigenvalues/ vectors which above a -3dB bound ref.
-        # to the maximum value of eigenvalues
-        ###
-        eigvalMax = np.max( np.abs( vals))
-        #eigvalMax = np.min( np.abs( vals))
-        
-        normedVals = np.log10( vals/ eigvalMax)
-        
-        cond = normedVals >= -4.0
-        #cond = np.isfinite( normedVals)# >= -4.0
-        
-        ind = np.argwhere( cond).flatten()
-        ####
-        vals = vals[ind]
-        norm = np.linalg.norm( vecs)
-        vecs = vecs#/ norm
-        vecs = vecs[:, ind]
-        Vt = Vt[ind, :]
-        ###
-        # done
-        ###
-        
-        if( self.debug):
-            print( 'vecs: {}\tVt: {}\nvals: {}\nnormedvals: {}'.format( vecs, Vt, vals, normedVals))
-            #sys.exit()
-        
-        return ind, vecs, vals, Vt, FrqSeries, ApproxSerLen
+            thr = -80.0 if( threshold_db is None) else float( threshold_db)
+            with np.errstate( divide = 'ignore'):
+                ind = np.flatnonzero( 20.0* np.log10( s/ smax) >= thr)
+
+        harm = np.array( [], dtype = int)
+        if( f0bins is not None and len( ind)):
+            nfft = 16* L
+            q = np.empty( len( ind))
+            for k, i in enumerate( ind):
+                u = U[:, i] - np.mean( U[:, i])
+                spec = np.abs( np.fft.rfft( u, n = nfft))
+                q[k] = ( np.argmax( spec[1:]) + 1)/ float( nfft)   # Quefrenz in Zyklen/ Bin
+            m = q* float( f0bins)                                   # in Vielfachen der Grundquefrenz
+            harm = ind[ ( np.round( m) >= 1) & ( np.abs( m - np.round( m)) <= tol)]
+
+        return { 'U': U, 's': s, 'Vt': Vt, 'ind': ind, 'harm': harm, 'L': L, 'H': H, 'N': N}
+
     
+
+    def __SSArecon__( self, res, idx, real = True):
+        """Rekonstruktion aus den Komponenten idx (Diagonalmittelung)."""
+        if( len( idx) == 0):
+            return np.zeros( res['N'])
+        Hr = ( res['U'][:, idx]* res['s'][idx]) @ res['Vt'][idx, :]
+        out = self.diagonalAveragedArray( Hr)
+        return np.real( out) if real else out
+
     
-    
-    def PCARotate( self, TmSeries):
-        
+
+    def ArtExtendSpec( self, FrqSeries, L = None, rank = None, energy = None, threshold_db = None):
         """
-        trying to derive the most prominent Eigenvalues of a series
-        based on a approx. squared matrix of TmSeries and rotate perform
-        a PCA rotation ... Singular Spectrum Analysis (SSA) 
+        Kompatibilitaets-Wrapper (gleiche Rueckgabe wie bisher).
+        FIX (Review): keine kuenstliche Verlaengerung auf eine Quadratzahl mehr -
+        die Hankelmatrix braucht das nicht (sie war ohnehin L x ( N - L + 1)),
+        und die angehaengten Spiegelwerte gingen in die SVD ein.
         """
-        BakTmSeries = np.copy( TmSeries)
-        bakShape = np.shape( BakTmSeries)
-        #Maxind = [-99, -99]
-        Maxind = -99
-        self.debug = False
-        AllPCATmSeries = []
-        if( BakTmSeries.ndim == 1):
-            BakTmSeries = np.atleast_2d( BakTmSeries)
-        
-        #Maxvecs = [[0],[1]]
-        #Maxvals = [[0],[1]]
-        #MaxVt = [[0],[1]]
-        
-        Maxvecs = [0]
-        Maxvals = [0]
-        MaxVt = [0]
-        
-        Artfaxis = fft.rfftfreq( len( TmSeries), d = self.dt) # only positive frequencies
-        if( self.debug):
-            print( 'Maxvecs[0]: {}, Maxvecs[1]: {}'.format( Maxvecs[0], Maxvecs[1]))
-            print( 'Maxvals[0]: {}, Maxvals[1]: {}'.format( Maxvals[0], Maxvals[1]))
-            print( 'MaxVt[0]: {}, MaxVt[1]: {}'.format( MaxVt[0], MaxVt[1]))
-            
-            
-            Maxvecs[0] = np.eye( int( np.floor( np.sqrt( len( TmSeries)))))
-            Maxvecs[1] = -np.eye( int( np.floor( np.sqrt( len( TmSeries)))))*5
-            
-            Maxvals[0] = np.ones( ( int( np.floor( np.sqrt( len( TmSeries)))), ), dtype = complex)
-            Maxvals[1] = -np.ones( ( int( np.floor( np.sqrt( len( TmSeries)))), ), dtype = complex)*3.0
-            
-            MaxVt[0] = np.eye( int( np.floor( np.sqrt( len( TmSeries)))), dtype = complex)
-            MaxVt[1] = -np.eye( int( np.floor( np.sqrt( len( TmSeries)))), dtype = complex)*6.0
+        res = self.__SSA__( FrqSeries, L = L, rank = rank, energy = energy, threshold_db = threshold_db)
+        ind = res['ind']
+        return ind, res['U'][:, ind], res['s'][ind], res['Vt'][ind, :], res['H'], res['N']
 
-            print( 'changed for testing...')
-            print( 'Maxvecs[0]: {}, Maxvecs[1]: {}'.format( Maxvecs[0], Maxvecs[1]))
-            print( 'Maxvals[0]: {}, Maxvals[1]: {}'.format( Maxvals[0], Maxvals[1]))
-            print( 'MaxVt[0]: {}, MaxVt[1]: {}'.format( MaxVt[0], MaxVt[1]))
-            sys.exit()
-        
-        
-        if( self.axis == 1):
-            for TmSeries in BakTmSeries:
-                
-                OrgTmSeries = np.copy( np.abs( TmSeries))
-                
-                actlen = len( OrgTmSeries)
-                bakactlen = np.copy( actlen)
-                """
-                artifically extend the time-series, so that one can derive
-                a NxN-matrix of it ... extension will be removed at the end
-                
-                Zitat: Google gemini: 
-                    https://share.google/aimode/Q1AZ0bTVj4VEFfX6z
-                Während die PCA im Zeitbereich empfindlich auf 
-                Phasenverschiebungen reagiert (ein verschobenes Signal wirkt 
-                wie ein anderes Muster), ist die FFT (bzw. das 
-                Amplitudenspektrum) phaseninvariant. Die PCA auf der FFT 
-                findet daher: Wiederkehrende Akkorde oder Klangfarben: Wenn 
-                Ihr Signal ein System ist, das in verschiedenen Fenstern immer 
-                wieder dieselbe Kombination von Frequenzen erzeugt (z.B. ein 
-                Grundton mit bestimmten Oberschwingungen), erkennt die PCA 
-                diese Kombination als einen einzigen Eigenvektor. Spektrale 
-                Texturen: Sie finden Muster, die über das gesamte Frequenzband 
-                verteilt sind, aber immer gemeinsam auftreten (z.B. das 
-                spezifische Frequenzprofil eines Maschinenschadens).
-                
-                """
-                
-                
-                
-                ind, vecs, vals, Vt, PCAPrep, ApproxSerLen = self.ArtExtendSpec( TmSeries)
-                
-                if( self.debug):
-                    print( 'shape of vecs is: {}'.format( np.shape( vecs)))
-                
-                
-                
-                
-            
-                """
-                eigenvalues(…, M) array ... vals
-        
-                The eigenvalues, each repeated according to its multiplicity. 
-                The eigenvalues are ordered due to SVD usage. The resulting 
-                array will be of complex type. When a is real the resulting 
-                eigenvalues will be real (0 imaginary part) or occur in 
-                conjugate pairs.
-        
-                eigenvectors(…, M, M) array ... Vt
-        
-                The normalized (unit “length”) eigenvectors, such that the 
-                column eigenvectors[i, :] is the eigenvector corresponding to 
-                the eigenvalue eigenvalues[i].
-        
-                
-                rotate data with found eigenvectors
-                Use Vt.conj().T @ Vt to get a square form of the eigenvectors
-                in order to get the original matrix form
-                """
-                if( self.debug):
-                    print( 'shape of TmSeries: {}'.format( np.shape( TmSeries)))
-                    print( 'shape of Vt: {}'.format( np.shape( Vt)))
-                #Inner = PCAPrep@ VtPos.conj().T
-                #if( self.debug):
-                #    print( 'shape of Inner: {}'.format( np.shape( Inner)))
-                
-                
-                
-                
-                #print( 'SqrtLen: {}'.format( SqrtLen))
-                #print( 'SqrtLen**2.0: {}'.format( SqrtLen**2.0))
-                #input()
-                
-                #!!! this needs to be done in reverse after applying the PCA rotation
-                """
-                reshape the PCA rotated matrix to original ndim = 1 array form
-                """
-                
-                #PCATmSeries = ( (Inner)@ VtPos).reshape( 1, ApproxSerLen)#
-                
-                PCATmSeries = vecs @ np.diag(vals) @ Vt
-                PCATmSeries = self.diagonalAvageredArray( PCATmSeries)
-                
-                """
-                end
-                
-                
-                reduce to original length of frequency-series and stack negative
-                and positive frequencies together
-                """
-                TmSeries = TmSeries[0:bakactlen]
-                
-                
+    
 
-                #PCATmSeries = np.hstack( ( PCATmSeriesNeg, PCATmSeries))
-                #PCATmSeries = np.hstack( ( PCATmSeries, PCATmSeriesNeg))
-                ApproxSerLen = len( PCATmSeries)
-                PCATmSeries = PCATmSeries[0:bakactlen]
-                
-                
-                if( self.debug):
-                    plt.close()
-                    plt.plot( self.t, np.abs( TmSeries), alpha = 0.3, label = 'TmSeries')
-                    plt.plot( self.t, np.abs( PCATmSeries), alpha = 0.3, label = 'PCATmSeries')
-                    plt.legend( loc = 'best')
-                    plt.grid( which = 'both')
-                    plt.show()
-                    #sys.exit()
-                if( self.debug):
-                    print( 'PCATmSeries: {}'.format( PCATmSeries))
+    def PCARotate( self, TmSeries, L = None, rank = None, energy = None, threshold_db = None):
+        """
+        SSA-Rekonstruktion jeder Reihe (entlang self.axis) aus den ausgewaehlten
+        Komponenten. Rueckgabe wie bisher:
+            PCATmSeries, Maxind, Maxvecs, Maxvals, MaxVt, MaxApproxSerLen
+        Reelle Eingabe -> reelle Ausgabe.
+        """
+        Series = np.asarray( TmSeries)
+        bakShape = Series.shape
+        is_real = np.isrealobj( Series)
+        rows = np.atleast_2d( Series) if( Series.ndim == 1 or self.axis == 1) else Series.T
 
-
-
-                
-                    #sys.exit()
-                AllPCATmSeries.append( PCATmSeries.flatten())
-                if( Maxind < len(ind)):
-                    Maxvecs = vecs
-                    Maxvals = vals
-                    MaxVt = Vt
-                    MaxApproxSerLen = ApproxSerLen
-                    Maxind = max( Maxind, len(ind))
-                #if( Maxind[1] < len(indNeg)):
-                #    Maxvecs[1] = vecsNeg
-                #    Maxvals[1] = valsNeg
-                #    MaxVt[1] = VtNeg
-                #    MaxApproxSerLen = ApproxSerLen
-                #    Maxind[1] = max( Maxind[1], len(indNeg))
-            #sys.exit()
-            PCATmSeries = np.array( AllPCATmSeries).reshape( bakShape)
-            #Maxind = max( Maxind, len(ind))
-        if( self.axis == 0):
-            for TmSeries in BakTmSeries.T:
-               
-                OrgTmSeries = np.copy( np.abs( TmSeries))
-                
-                actlen = len( OrgTmSeries)
-                bakactlen = np.copy( actlen)
-                """
-                artifically extend the time-series, so that one can derive
-                a NxN-matrix of it ... extension will be removed at the end
-                
-                Zitat: Google gemini: 
-                    https://share.google/aimode/Q1AZ0bTVj4VEFfX6z
-                Während die PCA im Zeitbereich empfindlich auf 
-                Phasenverschiebungen reagiert (ein verschobenes Signal wirkt 
-                wie ein anderes Muster), ist die FFT (bzw. das 
-                Amplitudenspektrum) phaseninvariant. Die PCA auf der FFT 
-                findet daher: Wiederkehrende Akkorde oder Klangfarben: Wenn 
-                Ihr Signal ein System ist, das in verschiedenen Fenstern immer 
-                wieder dieselbe Kombination von Frequenzen erzeugt (z.B. ein 
-                Grundton mit bestimmten Oberschwingungen), erkennt die PCA 
-                diese Kombination als einen einzigen Eigenvektor. Spektrale 
-                Texturen: Sie finden Muster, die über das gesamte Frequenzband 
-                verteilt sind, aber immer gemeinsam auftreten (z.B. das 
-                spezifische Frequenzprofil eines Maschinenschadens).
-                
-                """
-                
-                
-                
-                ind, vecs, vals, Vt, PCAPrep, ApproxSerLen = self.ArtExtendSpec( TmSeries)
-                
-                if( self.debug):
-                    print( 'shape of vecs is: {}'.format( np.shape( vecs)))
-                
-                
-                
-                
-            
-                """
-                eigenvalues(…, M) array ... vals
-        
-                The eigenvalues, each repeated according to its multiplicity. 
-                The eigenvalues are ordered due to SVD usage. The resulting 
-                array will be of complex type. When a is real the resulting 
-                eigenvalues will be real (0 imaginary part) or occur in 
-                conjugate pairs.
-        
-                eigenvectors(…, M, M) array ... Vt
-        
-                The normalized (unit “length”) eigenvectors, such that the 
-                column eigenvectors[i, :] is the eigenvector corresponding to 
-                the eigenvalue eigenvalues[i].
-        
-                
-                rotate data with found eigenvectors
-                Use Vt.conj().T @ Vt to get a square form of the eigenvectors
-                in order to get the original matrix form
-                """
-                if( self.debug):
-                    print( 'shape of TmSeries: {}'.format( np.shape( TmSeries)))
-                    print( 'shape of Vt: {}'.format( np.shape( Vt)))
-                #Inner = PCAPrep@ VtPos.conj().T
-                #if( self.debug):
-                #    print( 'shape of Inner: {}'.format( np.shape( Inner)))
-                
-                
-                
-                
-                #print( 'SqrtLen: {}'.format( SqrtLen))
-                #print( 'SqrtLen**2.0: {}'.format( SqrtLen**2.0))
-                #input()
-                
-                #!!! this needs to be done in reverse after applying the PCA rotation
-                """
-                reshape the PCA rotated matrix to original ndim = 1 array form
-                """
-                
-                #PCATmSeries = ( (Inner)@ VtPos).reshape( 1, ApproxSerLen)#
-                
-                PCATmSeries = vecs @ np.diag(vals) @ Vt
-                PCATmSeries = self.diagonalAvageredArray( PCATmSeries)
-                
-                """
-                end
-                
-                
-                reduce to original length of frequency-series and stack negative
-                and positive frequencies together
-                """
-                TmSeries = TmSeries[0:bakactlen]
-                
-                
-
-                #PCATmSeries = np.hstack( ( PCATmSeriesNeg, PCATmSeries))
-                #PCATmSeries = np.hstack( ( PCATmSeries, PCATmSeriesNeg))
-                ApproxSerLen = len( PCATmSeries)
-                PCATmSeries = PCATmSeries[0:bakactlen]
-                
-                
-                if( self.debug):
-                    plt.close()
-                    plt.plot( self.t, np.abs( TmSeries), alpha = 0.3, label = 'TmSeries')
-                    plt.plot( self.t, np.abs( PCATmSeries), alpha = 0.3, label = 'PCATmSeries')
-                    plt.legend( loc = 'best')
-                    plt.grid( which = 'both')
-                    plt.show()
-                    #sys.exit()
-                if( self.debug):
-                    print( 'PCATmSeries: {}'.format( PCATmSeries))
-                    #sys.exit()
-                AllPCATmSeries.append( PCATmSeries.flatten())
-                if( Maxind < len(ind)):
-                    Maxvecs = vecs
-                    Maxvals = vals
-                    MaxVt = Vt
-                    MaxApproxSerLen = ApproxSerLen
-                    Maxind = max( Maxind, len(ind))
-                #if( Maxind[1] < len(indNeg)):
-                #    Maxvecs[1] = vecsNeg
-                #    Maxvals[1] = valsNeg
-                #    MaxVt[1] = VtNeg
-                #    MaxApproxSerLen = ApproxSerLen
-                #    Maxind[1] = max( Maxind[1], len(indNeg))
-                
-            #sys.exit()
-            PCATmSeries = np.array( AllPCATmSeries).reshape( bakShape)
-            #Maxind = max( Maxind, len(ind))
-
-
-
-        #sys.exit()
+        Maxind, Maxvecs, Maxvals, MaxVt, MaxApproxSerLen = -1, None, None, None, None
+        out = np.empty( rows.shape, dtype = rows.dtype if not is_real else np.float64)
+        for k, x in enumerate( rows):
+            res = self.__SSA__( x, L = L, rank = rank, energy = energy, threshold_db = threshold_db)
+            out[k] = self.__SSArecon__( res, res['ind'], real = is_real)
+            if( len( res['ind']) > Maxind):
+                ind = res['ind']
+                Maxind = len( ind)
+                Maxvecs, Maxvals, MaxVt = res['U'][:, ind], res['s'][ind], res['Vt'][ind, :]
+                MaxApproxSerLen = res['N']
+        if( Series.ndim == 1):
+            PCATmSeries = out[0]
+        elif( self.axis == 1):
+            PCATmSeries = out
+        else:
+            PCATmSeries = out.T
+        assert( PCATmSeries.shape == bakShape)
         return PCATmSeries, Maxind, Maxvecs, Maxvals, MaxVt, MaxApproxSerLen
-    
-    ###
-    # from gemini ...
-    # create a wrapper function around the minimum_scalar function in order
-    # to prevent repetition of the same integer value in the minimum_scalar
-    # attempt
-    ###
-    def starte_optimierung(self, nInit, aktuelles_RefSpec):
-        verlauf = {}  # Dictionary to remember seen integers: {n_integer: result}
 
-        def target_wrapper(n_float):
-            n_int = int(round(n_float))
-            
-            # If we haven't calculated this integer yet, do it now
-            if n_int not in verlauf:
-                verlauf[n_int] = self.__SlepTest__(n_int, aktuelles_RefSpec)
-                
-            # Return the stored result (instantly skips calculation on duplicates)
-            return verlauf[n_int]
+
     
-        nOpt = minimize_scalar( target_wrapper, bounds = (1, nInit), method = 'bounded')
-        print( 'nOpt.x derived to: {}, nOpt.success derived to: {}, nOpt.message derived to: {}, nOpt.fun derived to: {}'.format( nOpt.x, nOpt.success, nOpt.message, nOpt.fun))
-        return int( round(nOpt.x))
+    @staticmethod # markiert nur die funktion direkt danach als eigenständige funktion, die nicht teil der klasse ist und somit keine self. parameter enthält
+    def _refine_peak( y, i):
+        """Parabolische Interpolation des Maximums von y um Index i (Bruchteil-Bin)."""
+        if( i <= 0 or i >= len( y) - 1):
+            return float( i)
+        a, b, c = y[i - 1], y[i], y[i + 1]
+        den = a - 2.0* b + c
+        return float( i) if( den == 0) else i + 0.5* ( a - c)/ den
+
+    
+
+    def __SpecBaseline__( self, mag, basewin, base_rank):
+        """
+        Untergrund (Rauschboden) eines Betragsspektrums in dB:
+        gleitender Median des log-Betrags (unempfindlich gegen Peaks), danach mit
+        SSA geglaettet (Rekonstruktion aus den ersten base_rank Komponenten).
+        """
+        from scipy.ndimage import median_filter
+        tiny = np.finfo( float).tiny
+        ldb = 20.0* np.log10( np.maximum( mag, tiny))
+        floor = np.max( ldb) - 300.0              # numerisch leere Bins begrenzen
+        ldb = np.maximum( ldb, floor)
+        base = median_filter( ldb, size = basewin, mode = 'nearest')
+        if( base_rank and len( base) > 4):
+            res = self.__SSA__( base, L = min( basewin, len( base)// 2), rank = base_rank)
+            base = self.__SSArecon__( res, res['ind'])
+        return ldb, base
+
+    
+
+    def __HarmSeries__( self, fpk, prom, tolfun, f0 = None, maxmiss = 2, maxorder = None,
+                        fund_db = 15.0, harmthr = None, minfund = 0.0):
+        """
+        Peaks (Frequenzen in Bins, aufsteigend) zu Oberwellenreihen gruppieren.
+
+        f0 = None : jeder noch freie Peak (aufsteigend) ist Kandidat fuer eine
+                    Grundwelle, sofern er mindestens fund_db ueber dem Untergrund
+                    liegt; Peaks bei k* f0 (k = 2, 3, ...) innerhalb tolfun( k, f0)
+                    werden ihm zugeordnet, nach maxmiss fehlenden Ordnungen in Folge
+                    endet die Reihe. Eine Reihe braucht mindestens eine Oberwelle.
+        f0 gegeben: nur diese Grundwellen (Bins), Peak bei f0 selbst wird gesucht.
+        harmthr   : FIX (Review 5) Funktion ( k, f0) -> Mindesthoehe (dB) einer
+                    Oberwelle im Toleranzfenster (Fehlalarm-Schwelle, siehe
+                    __HarmCleanSeg__); None -> nur peak_db.
+        minfund   : FIX (Review 5) kleinste zulaessige Grundwelle in Bins
+                    (nahe DC ist der Untergrund unzuverlaessig).
+        Rueckgabe: Liste von dicts { 'f0': Bins, 'fund': Peakindex oder None,
+                                     'harm': [( k, Peakindex), ...]}
+        """
+        npk = len( fpk)
+        used = np.zeros( npk, dtype = bool)
+        series = []
+        if( f0 is None):
+            cands = [ ( fpk[i], i) for i in range( npk) if( prom[i] >= fund_db and fpk[i] >= minfund)]
+        else:
+            cands = [ ( float( f), None) for f in np.atleast_1d( f0)]
+        top = fpk[-1] if npk else 0.0
+        for fc, ic in cands:
+            if( ic is not None and used[ic]):
+                continue
+            fund = ic
+            if( fund is None and npk):                 # vorgegebenes f0: Peak dort suchen
+                j = int( np.argmin( np.abs( fpk - fc)))
+                if( abs( fpk[j] - fc) <= tolfun( 1, fc) and not used[j]):
+                    fund = j
+            fest = fpk[fund] if fund is not None else fc
+            harm, miss, k = [], 0, 2
+            while( k* fest <= top + tolfun( k, fest) and miss <= maxmiss):
+                if( maxorder is not None and k > maxorder):
+                    break
+                free = np.flatnonzero( ~used)
+                if( fund is not None):
+                    free = free[ free != fund]
+                if( len( free) == 0):
+                    break
+                d = np.abs( fpk[free] - k* fest)
+                hit = free[ d <= tolfun( k, fest)]
+                if( harmthr is not None and len( hit)):
+                    hit = hit[ prom[hit] >= harmthr( k, fest)]   # FIX (Review 5)
+                if( len( hit)):
+                    # alle Peaks im Toleranzfenster (breite/aufgespaltene Oberwelle,
+                    # z.B. bei leichter Frequenzdrift)
+                    harm.extend( ( k, j) for j in hit)
+                    used[hit] = True
+                    miss = 0
+                    # f0 nachfuehren (Least Squares ueber Grundwelle und Oberwellen)
+                    ks = np.array( [ 1] + [ h[0] for h in harm]) if fund is not None else np.array( [ h[0] for h in harm])
+                    fs = np.array( ( [ fpk[fund]] if fund is not None else []) + [ fpk[h[1]] for h in harm])
+                    fest = float( np.sum( ks* fs)/ np.sum( ks**2))
+                else:
+                    miss += 1
+                k += 1
+            if( f0 is None and len( harm) == 0):
+                continue
+            if( fund is not None):
+                used[fund] = True
+            for _, j in harm:
+                used[j] = True
+            series.append( { 'f0': fest, 'fund': fund, 'harm': harm})
+        return series
+
+    
+
+    def __PeakRegion__( self, resid, i, edge_db, lobe, maxhalf):
+        """Bins um Peak i, bis resid fuer >= lobe Bins unter edge_db bleibt."""
+        n = len( resid)
+        lo = i
+        while( lo > 0 and i - lo < maxhalf and np.max( resid[ max( lo - lobe, 0):lo]) >= edge_db):
+            lo -= 1
+        hi = i
+        while( hi < n - 1 and hi - i < maxhalf and np.max( resid[ hi + 1:hi + 1 + lobe]) >= edge_db):
+            hi += 1
+        return lo, hi
+
+    
+
+    def __HarmCleanSeg__( self, mag, f0bins, peak_db, fund_db, side_db, edge_db, basewin, base_rank,
+                          lobe, rel_tol, maxmiss, maxorder, keep_fundamental, alpha = 0.01):
+        """
+        Ein Betragsspektrum (Index 0 = f = 0, aufsteigend) bereinigen.
+        Rueckgabe: neuer Betrag, Untergrund (Betrag), Liste der Reihen.
+        """
+        ldb, base = self.__SpecBaseline__( mag, basewin, base_rank)
+        resid = ldb - base
+        pk, _ = sg.find_peaks( resid, height = peak_db, distance = max( lobe, 1))
+        pk = pk[ pk > 0]                                     # DC nie als Peak
+        # Nebenmaxima (Seitenkeulen, Schultern) einem Hauptpeak zuordnen: vom
+        # hoechsten Peak abwaerts; ein kleinerer Peak in dessen Bereich gilt als
+        # Seitenkeule, solange er unter der Seitenkeulen-Huelle liegt
+        # (|sin( pi d)/( pi d)|, d in Hauptkeulenbreiten, + side_db Reserve).
+        # Liegt er darueber, ist er ein eigener Peak (z.B. Oberwelle neben f0).
+        order = pk[ np.argsort( -resid[pk])]
+        keep = []
+        side = np.zeros( len( resid), dtype = bool)
+        for i in order:
+            if( side[i]):
+                continue
+            keep.append( i)
+            lo, hi = self.__PeakRegion__( resid, i, edge_db, lobe, len( resid))
+            for j in pk[ ( pk >= lo) & ( pk <= hi) & ( pk != i)]:
+                d = max( abs( j - i)/ float( lobe), 1.0)
+                if( ldb[j] <= ldb[i] - 20.0* np.log10( np.pi* d) + side_db):
+                    side[j] = True
+        pk = np.sort( np.array( keep, dtype = int))
+        # Bereich je Peak: bis resid unter edge_db faellt, hoechstens bis zum
+        # Minimum zwischen zwei benachbarten (eigenen) Peaks
+        regions = {}
+        for m, i in enumerate( pk):
+            lo, hi = self.__PeakRegion__( resid, i, edge_db, lobe, len( resid))
+            if( m > 0):
+                lo = max( lo, pk[m - 1] + int( np.argmin( resid[pk[m - 1]:i + 1])))
+            if( m < len( pk) - 1):
+                hi = min( hi, i + int( np.argmin( resid[i:pk[m + 1] + 1])))
+            regions[i] = ( lo, hi)
+        fpk = np.array( [ self._refine_peak( ldb, i) for i in pk])
+        prom = resid[pk]
+        tolfun = lambda k, f: max( 1.0* lobe, rel_tol* k* f)
+        ######################################################################
+        # FIX (Review 5): Fehlalarm-Schwelle fuer Oberwellen.
+        # Bisher reichte peak_db (10 dB) ueber dem Untergrund. Rauschspitzen
+        # erreichen in einem Spektrum mit einigen 1000 Bins aber 11-13 dB, und
+        # das Toleranzfenster bei k* f0 ist bei rel_tol = 0.01 dutzende Bins
+        # breit -> Scheinoberwellen (Test: 4. Oberwelle bei 1.99 Hz im
+        # Beispielsignal 0.5 Hz + 1.5 Hz, ohne aug 6. und 9. Oberwelle).
+        # Leistungsverhaeltnis r = 10**( resid/ 10) zum Untergrund ist fuer
+        # Rauschen etwa exponentialverteilt: P( r > x) = exp( -x/ m).
+        # m wird aus dem 99 %-Quantil der Daten geschaetzt (beruecksichtigt
+        # auch die schwereren Raender des augmentierten Spektrums):
+        #     m = q99( r)/ ln( 100)
+        # Schwelle fuer Ordnung k (Fensterbreite nwin, bis zu kmax Ordnungen,
+        # Fehlalarmwahrscheinlichkeit alpha je Reihe, Bonferroni):
+        #     r_thr = m* ln( nwin* kmax/ alpha)
+        ######################################################################
+        r_all = 10.0**( resid[1:]/ 10.0)
+        m_eff = max( np.percentile( r_all, 99.0)/ np.log( 100.0), 1.0/ np.log( 2.0))
+        nbin = len( resid)
+        def harmthr( k, f):
+            nwin = 2.0* tolfun( k, f) + 1.0
+            kmax = max( nbin/ max( f, 1.0), 1.0)
+            r_thr = m_eff* np.log( nwin* kmax/ float( alpha))
+            return max( peak_db, 10.0* np.log10( r_thr))
+        fund_thr = max( fund_db, 10.0* np.log10( m_eff* np.log( nbin/ float( alpha))))
+        series = self.__HarmSeries__( fpk, prom, tolfun, f0 = f0bins,
+                                      maxmiss = maxmiss, maxorder = maxorder,
+                                      fund_db = fund_thr, harmthr = harmthr,
+                                      minfund = 3.0* lobe)
+        basemag = 10.0**( base/ 20.0)
+        newmag = mag.copy()
+        removed = np.zeros( len( mag), dtype = bool)
+        for s in series:
+            targets = [ j for _, j in s['harm']]
+            if( not keep_fundamental and s['fund'] is not None):
+                targets.append( s['fund'])
+            maxhalf = max( int( 0.5* s['f0']), lobe)          # nie bis zum Nachbarn
+            s['bins'] = []
+            for j in targets:
+                lo, hi = regions[pk[j]]
+                lo, hi = max( lo, pk[j] - maxhalf), min( hi, pk[j] + maxhalf)
+                sl = slice( lo, hi + 1)
+                newmag[sl] = np.minimum( mag[sl], basemag[sl])
+                removed[sl] = True
+                s['bins'].append( ( lo, hi))
+            s['fund_bin'] = None if s['fund'] is None else float( fpk[s['fund']])
+            s['harm_bins'] = [ ( k, float( fpk[j])) for k, j in s['harm']]
+        return newmag, basemag, series, removed
+
+    
+
+    def SSAFilterSpec( self, mode = 'fundamental', f0 = None, peak_db = 10.0, fund_db = 15.0,
+                       side_db = 3.0, edge_db = 3.0,
+                       rel_tol = 0.01, maxmiss = 2, maxorder = None, basewin = None,
+                       base_rank = 3, fill = 'noise', seed = 0,
+                       L = None, rank = None, energy = None, threshold_db = None,
+                       alpha = 0.01):
+        """
+        Oberwellenfilter auf self.fdataFFT (Aufruf nach __myFFTproc__, vor __Ret2OldLen__).
+
+        mode = 'fundamental' ... hervorstehende Peaks auf die Grundharmonische
+                                 reduzieren: 2 f0, 3 f0, ... werden auf den
+                                 Untergrund abgesenkt, f0 bleibt (Standard)
+               'remove'      ... wie 'fundamental', aber auch f0 entfernen
+               'extract'     ... nur die Oberwellen (2 f0, 3 f0, ...) behalten,
+                                 d.h. Differenz Original - 'fundamental'
+               'denoise'     ... SSA-Rekonstruktion des Betragsspektrums aus den
+                                 ausgewaehlten Komponenten (L, rank, energy,
+                                 threshold_db; bisheriges PCARotate-Verhalten)
+
+        f0        ... None: Grundwellen automatisch aus den Peaks bestimmen
+                      (mehrere Reihen moeglich); sonst Grundfrequenz(en) in Hz,
+                      Skalar oder Liste
+        peak_db   ... Mindesthoehe einer Oberwelle ueber dem Untergrund in dB
+        fund_db   ... Mindesthoehe einer Grundwelle ueber dem Untergrund in dB
+                      (nur bei f0 = None; hoeher als peak_db, damit zufaellige
+                      Rauschspitzen, die bis ~14 dB erreichen, keine Reihe bilden)
+        side_db   ... Reserve (dB) ueber der Seitenkeulen-Huelle eines staerkeren
+                      Peaks; darueber gilt ein Nachbarpeak als eigener Peak
+        edge_db   ... Peakbereich endet, wenn der Peak unter edge_db ueber dem
+                      Untergrund faellt
+        rel_tol   ... relative Toleranz fuer k* f0 (mindestens eine Hauptkeulen-
+                      breite); f0 wird mit jeder gefundenen Oberwelle nachgefuehrt.
+                      Alle Peaks im Toleranzfenster gehoeren zur Oberwelle k.
+                      Bei schwankender Drehzahl/Frequenz mindestens so gross wie
+                      die relative Schwankung waehlen.
+        maxmiss   ... so viele fehlende Ordnungen in Folge, dann endet eine Reihe
+        alpha     ... ( Review 5) Fehlalarmwahrscheinlichkeit je Reihe: eine
+                      Oberwelle muss zusaetzlich zu peak_db eine aus der
+                      Rauschstatistik des Spektrums abgeleitete Schwelle
+                      ueberschreiten (abhaengig von Fensterbreite und Anzahl
+                      der Ordnungen); Grundwellen ebenso ( max mit fund_db).
+                      Peaks unter 3 Hauptkeulenbreiten gelten nie als Grundwelle.
+        maxorder  ... hoechste Ordnung k (None: bis Nyquist)
+        basewin   ... Fenster (Bins) des gleitenden Medians fuer den Untergrund
+                      (Default: 60 Hauptkeulenbreiten, mindestens 101; breiter
+                      waehlen, wenn Peaks z.B. durch Frequenzdrift breit sind)
+        base_rank ... SSA-Komponenten zum Glaetten des Untergrunds (0: aus)
+        fill      ... Fuellung der entfernten Peakbereiche mit Untergrundbetrag und
+                      'noise': Zufallsphase (Startwert seed, reproduzierbar) ->
+                               Rest der Oberwelle auf Rauschniveau (Standard)
+                      'floor': Originalphase -> kohaerenter Rest in Hoehe des
+                               Untergrunds (~ -13 dB statt Rauschniveau)
+
+        Ergebnis:
+            self.filtfdataSSA ... gefiltertes Spektrum (wie self.fdataFFT: fftshift, Skalierung)
+            self.filtdataSSA  ... Zeitreihe; __Ret2OldLen__ schneidet aus und
+                                  addiert self.avg wieder -> direkt mit self.data vergleichbar
+            self.SSAInfo      ... je Reihe: gefundene Oberwellenreihen in Hz
+                                  ( f0, Grundwellenpeak, [( k, f_k), ...]),
+                                  Untergrund ( Betrag) und Maske der geaenderten Bins
+        """
+        if( fill not in ( 'noise', 'floor')):
+            raise ValueError( "fill muss 'noise' oder 'floor' sein")
+        rng = np.random.default_rng( seed)
+        if( mode not in ( 'fundamental', 'remove', 'extract', 'denoise')):
+            raise ValueError( "mode muss 'fundamental', 'remove', 'extract' oder 'denoise' sein")
+
+        F = self.fdataFFT
+        tax = self.axis if( F.ndim == 2) else 0
+        rows = np.atleast_2d( F) if( F.ndim == 1) else ( F if tax == 1 else F.T)
+        n = rows.shape[1]
+        c = n// 2                                   # Index von f = 0 im fftshift-Spektrum
+        df = 1.0/ ( n* self.dt)
+        f0bins = None if( f0 is None) else np.atleast_1d( np.asarray( f0, dtype = float))/ df
+        is_real = np.isrealobj( self.augdata)
+        # Hauptkeulenbreite in Bins: augmentierte Laenge / Originallaenge
+        norg = max( int( self.orgEndInd - self.orgStartInd), 1)
+        lobe = max( int( np.ceil( n/ float( norg))), 1)
+        if( basewin is None):
+            basewin = max( 60* lobe, 101)
+        basewin = int( basewin) | 1                 # ungerade
+
+        def clean( mag):
+            return self.__HarmCleanSeg__( mag, f0bins, peak_db, fund_db, side_db, edge_db, basewin, base_rank,
+                                          lobe, rel_tol, maxmiss, maxorder,
+                                          keep_fundamental = ( mode != 'remove'), alpha = alpha)
+
+        out = rows.copy()
+        self.SSAInfo = []
+        for r, X in enumerate( rows):
+            # Segmente mit Index 0 = f = 0, aufsteigend |f|
+            segs = [ ( np.arange( c, n), 1.0)]
+            if( not is_real):
+                segs.append( ( np.arange( c, -1, -1), -1.0))
+            info = { 'series': [], 'baseline': [], 'removed': []}
+            for idx, sgn in segs:
+                seg = X[idx]
+                mag = np.abs( seg)
+                phase = np.exp( 1j* np.angle( seg))
+                if( mode == 'denoise'):
+                    res = self.__SSA__( mag, L = L, rank = rank, energy = energy,
+                                        threshold_db = threshold_db)
+                    newmag = np.clip( self.__SSArecon__( res, res['ind']), 0.0, None)
+                    info['series'].append( { 'L': res['L'], 's': res['s'], 'ind': res['ind']})
+                else:
+                    newmag, basemag, series, removed = clean( mag)
+                    for s in series:
+                        info['series'].append( {
+                            'f0': sgn* s['f0']* df,
+                            'fund': None if s['fund_bin'] is None else sgn* s['fund_bin']* df,
+                            'harm': [ ( k, sgn* fb* df) for k, fb in s['harm_bins']]})
+                    info['baseline'].append( basemag)
+                    info['removed'].append( removed)
+                    if( fill == 'noise' and np.any( removed)):
+                        phase = phase.copy()
+                        phase[removed] = np.exp( 2j* np.pi* rng.random( np.count_nonzero( removed)))
+                newseg = newmag* phase
+                if( mode == 'extract'):
+                    newseg = seg - newseg
+                out[r, idx] = newseg
+            if( is_real):
+                k = np.arange( 1, n - c)
+                out[r, c - k] = np.conj( out[r, c + k])     # Index 0 bei geradem n (-fnyq) bleibt original
+                if( mode == 'extract' and c - k[-1] > 0):
+                    out[r, 0] = 0.0                         # -fnyq gehoert nicht zu den Oberwellen
+            self.SSAInfo.append( info)
+            if( self.debug):
+                for s in info['series']:
+                    if( 'f0' in s):
+                        print( 'Reihe {}: f0 = {:.4f} Hz, Oberwellen {}'.format(
+                               r, s['f0'], [ ( k, round( f, 4)) for k, f in s['harm']]))
+
+        filtf = out[0] if( F.ndim == 1) else ( out if tax == 1 else out.T)
+        td = np.fft.ifft( np.fft.ifftshift( filtf, axes = tax), axis = tax)/ self.AmplitudeScale
+        # FIX (Review 5): ohne aug ist das Spektrum Hann-gefenstert -> Fenster
+        # herausrechnen (vorher blieb die Reihe gefenstert, Amplitude im Mittel 0.5)
+        td, self.filtvalidSSA = self.__WinCorr__( td, tax)
+        self.filtfdataSSA = filtf
+        self.filtdataSSA = np.real( td) if( is_real) else td
+        return self.filtdataSSA
+
+
     ###
     # end
     ###
-    
-    
-    def __SlepProd__( self, n, RefSpec):
-        
-        
-        
-        n = int( np.ceil( n))
-        """
-        Iterative approach for Dyn-Slep-derivation
-        """
-        
-        
-        #dump = self.augdata
-        
-        
-        dump = RefSpec
-        if( dump.ndim == 1):
-            dump = np.atleast_2d( dump)
-        #if( np.shape( dump)[0] == np.shape( self.data)[1] or np.shape( dump)[1] == np.shape( self.data)[0]):
-        #    self.augdata = dump.T
-        #    dump = self.augdata
-        if( self.debug):
-            print( 'shape of dump: {}'.format( np.shape( dump)))
-        """
-        
-        derive frequency axis cause field-augmentation has to be concerned
-        
-        """
-        
-        self.len = np.shape( self.augt)[0]
-        #SqrtLen = int( np.floor( np.sqrt( self.len)))
-        self.fnyq = 1.0/ 2.0/ self.dt
-        if( self.debug):
-            print( 'self.len is: {}'.format( self.len))
-        self.fmin = 1.0/ float( self.len)/ self.dt
-        self.__faxis__()
-        
-        N, M = np.shape( dump)
-        
-        if( self.axis == 0):
-            M = 1
-        elif( self.axis == 1):
-            N = 1
-        
-        if( self.debug):
-            print( 'Length for dpss: {}'.format( [N, M][self.axis]))
-            print( 'N, M', N, M)
-        #slep = dpss( [N, M][self.axis], 5, self.NumOfSlep, norm = 2)
-        ### defined bandwidth of signals to be averaged as a factor to be  multiplied to BW
-        ### For example a W = 24 with a sample length of 86400 seconds that you average over
-        ### one hour of samples along that one day
-        W = 5        
-        BW = 2.* self.fmin* W 
-        twoNW = float( self.len* self.dt* BW) # from scipy doc(https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.dpss.html): Standardized half bandwidth corresponding to 2*NW = BW/f0 = BW*N*dt where dt is taken as 1
-        if( self.debug):#self.debug):
-            print( 'twoNW', twoNW)
-        
-        
-        fdata = np.zeros( ( N, M), dtype = complex)
-        if( self.debug):
-            print( '\nActual number of slepian windows to be derived: {}'.format( n))
-        if( self.debug):
-            print( 'shape of prepared fdata: {}'.format( np.shape( fdata)))
-        
-        
-        bakslep, ratios = dpss( [N, M][self.axis], twoNW, n, norm = 'approximate', return_ratios = True)
-        #bakslep, ratios = dpss( [N, M][self.axis], twoNW, 200, norm = 'approximate', return_ratios = True)
-        
-        
-        
-        if( self.debug):
-            print( 'length of ratios: {}'.format( len( ratios)))
-            print( 'ratios: {}'.format( ratios))
-        
-        if( self.axis == 0):
-            for k, d in enumerate( dump.T):
-                if( self.debug):
-                    print( 'shape of d in dump is: {}'.format( np.shape( d)))
-                if( bakslep.ndim == 1):
-                    slep = np.atleast_2d( bakslep[:,-1]).T # taking only last slepian window for covariance tests
-                else:
-                    slep = bakslep
-                #print( 'shape of d is: {}'.format( np.shape( d)))
-                #print( 'shape of slep is: {}'.format( np.shape( slep)))
-                #print( 'shape of d* slep is: {}'.format( np.shape( d* slep)))
-                #print( 'mean of d[{}] with nans is: {}'.format( k, np.mean( d)))
-                #print( 'isnan of d in dump is: {}'.format( np.isnan( d)))
-                if( np.any( np.isnan( d))):
-                    #print( "[{}]-th column has some nan's".format( k, d))
-                    raise self.MyException( "[{}]-th column has some nan's".format( k, d))
-                if( self.debug):
-                    print( 'shape of d is: {}'.format( np.shape( d)))
-                    print( 'shape of slep is: {}'.format( np.shape( slep)))
-                phase = fft.fft( d)
-                phase = phase/ np.abs( phase)
-                dummy = ( d* slep).T
-                if( self.debug):
-                    print( 'shape of d* slep is: {}'.format( np.shape( dummy)))
-                #fdata[k,:] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis) * np.sqrt( self.fmin)), axis = 1)
-                #fdata[:, k] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis)), axis = 1)
-                """
-                 * self.AmplitudeScale ... to care for different length of timeseries
-                 * self.slepScale ... to care for Nyquist scaling in slepian averaging due to power-spectral-density average and taking square-root
-                """
-                Unweighed = np.nanmedian( np.abs( fft.fft( dummy* self.AmplitudeScale, axis = self.axis))**2.0, axis = 1)* self.slepScale
-                #SlepSum = np.nansum( np.abs( fft.fft( slep, axis = self.axis)), axis = 1)
-                fdata[:, k] = np.sqrt( Unweighed)* np.exp( 1j* phase)
-            #print( 'shape of fData in MySlepianApproach is:\n\t{}'.format( np.shape( fData)))
-            #sys.exit()
-        elif( self.axis == 1):
-            for k, d in enumerate( dump):
-                #slep = dpss( [N, M][self.axis], twoNW, n, norm = 'approximate')
-                if( self.debug):
-                    print( 'shape of d in dump is: {}'.format( np.shape( d)))
-                if( bakslep.ndim == 1):
-                    slep = np.atleast_2d( bakslep[-1,:])
-                else:
-                    slep = bakslep
-                    #slep = np.ones( np.shape( bakslep), dtype = float) + np.random.sample( np.shape( bakslep))* 0.5 + 1j* np.zeros( np.shape( bakslep), dtype = float)
-                    
-                    #slep = slep/ np.atleast_2d( np.sum( slep, axis = 0))
-                #print( 'shape of d is: {}'.format( np.shape( d)))
-                #print( 'shape of slep is: {}'.format( np.shape( slep)))
-                #print( 'shape of d* slep is: {}'.format( np.shape( d* slep)))
-                #print( 'mean of d[{}] with nans is: {}'.format( k, np.mean( d)))
-                #print( 'isnan of d in dump is: {}'.format( np.isnan( d)))
-                if( np.any( np.isnan( d))):
-                    #print( "[{}]-th column has some nan's".format( k, d))
-                    raise self.MyException( "[{}]-th column has some nan's with d: {}".format( k, d))
-                if( self.debug):
-                    print( 'shape of d is: {}'.format( np.shape( d)))
-                    print( 'shape of slep is: {}'.format( np.shape( slep)))
-                phase = fft.fft( d)
-                phase = phase/ np.abs( phase)
-                dummy = ( d* slep)
-                if( self.debug):
-                    print( 'shape of d* slep is: {}'.format( np.shape( dummy)))
-                #fdata[k,:] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis) * np.sqrt( self.fmin)), axis = 1)
-                #fdata[k, :] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis)), axis = 0).T
-                """
-                 * self.AmplitudeScale ... to care for different length of timeseries
-                 * self.slepScale ... to care for Nyquist scaling in slepian averaging due to power-spectral-density average and taking square-root
-                """
-                UnWeighed = np.nanmedian( np.abs( fft.fft( dummy* self.AmplitudeScale, axis = self.axis))**2.0, axis = 0).T* self.slepScale
-                #SlepSum = np.nansum( np.abs( fft.fft( slep, axis = self.axis)), axis = 0).T
-                fdata[k, :] = np.sqrt( UnWeighed)* np.exp( 1j* phase)
-            #print( 'shape of fData in MySlepianApproach is:\n\t{}'.format( np.shape( fData)))
-            #sys.exit()
-        #dummy = np.abs( fft.fftshift( fdata, axes = self.axis))
-        dummy = fft.fftshift( fdata, axes = self.axis)
-        #dummy = np.abs( fdata)
-        if( False):
-            ndummy = []
-            
-            phase = dummy/ np.abs( dummy)
-            abszissa = np.log10( np.abs( dummy))
-            ordinate = np.log10( np.abs( RefSpec))
-            if( ordinate.ndim == 1):
-                """
-                transposing to be in same shape as 
-                """
-                ordinate = np.atleast_2d( ordinate)
-                if( np.argmin( ordinate) != np.argmin( abszissa)):
-                    ordinate = ordinate.T
-                    ordinate = np.repeat( ordinate, np.min( np.shape( abszissa))).reshape( np.shape( abszissa))
-            
-            if( self.debug):
-                print( 'shape of ordinate after equalization of shapes: {}'.format( np.shape( ordinate)))
-                print( 'shape of abszissa after equalization of shapes: {}'.format( np.shape( abszissa)))
-            """
-            derive a calibrated version of the slepian tapered spectrum
-            """
-            for k, ( el, des) in enumerate( zip( abszissa[:, self.posind], ordinate[:, self.posind])):
-                poly = np.polyfit( el[n:], des[n:], 1)
-                helpv = 10.0**( np.polyval( poly, abszissa[ k,:]))
-                
-                helpv = helpv* np.exp( 1j* phase[k,:])
-                ndummy.append( helpv)
-                
-            if( self.debug):
-                print( 'shape of ndummy: {}'.format( np.shape( ndummy)))
-            ndummy = np.array( ndummy, dtype = complex)
-            
-            """
-            end
-            """
-            
-            if( self.debug):
-                if( RefSpec.ndim == 1):
-                    """
-                    transposing to be in same shape as 
-                    """
-                    ordinate = np.atleast_2d( RefSpec)
-                    if( np.argmin( ordinate) != np.argmin( abszissa)):
-                        ordinate = ordinate.T
-                        ordinate = np.repeat( ordinate, np.min( np.shape( abszissa))).reshape( np.shape( abszissa))
-                for bl, el, r in zip( ndummy, dummy, ordinate):
-
-                    plt.close()
-                    plt.loglog( self.faxis[self.posind], np.abs( el)[self.posind], label = 'dummy', alpha = 0.3)
-                    plt.loglog( self.faxis[self.posind], np.abs( r)[self.posind], label = 'reference', alpha = 0.3)
-                    plt.loglog( self.faxis[self.posind], np.abs( bl)[self.posind], label = 'ndummy', alpha = 0.3)
-                    plt.grid( which = 'both')
-                    plt.legend( loc = 'best')
-                    plt.show()
-                #sys.exit()
-            """
-            replace the slepian spectrum with its calibrated counterpart
-            """
-            dummy = ndummy
-            del ndummy
-            
-            """
-            end
-            """
-        if( self.debug):
-            print( 'dummy:\n{}'.format( dummy))
-            print( 'Is there any nan in dummy:\n{}'.format( np.any( np.isnan( dummy))))
-            print( 'shape of dummy after normalization with dummymag: {}'.format( np.shape( dummy)))
-        
-        
-        
-        return dummy, ratios
     
     
     
@@ -3613,9 +2887,12 @@ class FrqFilter:
         """
         normalize weights in order to always minimize that sample with the highest weight
         """
-        cond = np.isnan( EstWeigh)
-        ind = np.argwhere( cond).flatten()
-        EstWeigh[:, ind] = 0.0       
+        # FIX (Review): np.argwhere auf 2D liefert (Zeile, Spalte)-Paare; .flatten()
+        # mischt Zeilen- und Spaltenindizes -> falsche Elemente wurden 0 gesetzt.
+        #cond = np.isnan( EstWeigh)
+        #ind = np.argwhere( cond).flatten()
+        #EstWeigh[:, ind] = 0.0
+        EstWeigh[ ~np.isfinite( EstWeigh)] = 0.0
         EstWeigh = EstWeigh#/ np.nansum( np.abs( EstWeigh))#np.max( np.abs( EstWeigh))
         #EstWeigh = fft.ifft( fft.ifftshift( EstWeigh))
         #EstWeigh = EstWeigh* 0.3
@@ -3688,7 +2965,7 @@ class FrqFilter:
                         
                 # 5. DYNAMIC K EXTRACTION: Calculate the effective number of tapers
                 # Using the "Equivalent Number of Tapers" equation derived from degrees of freedom:
-                # K_eff(f) = (\sum d_k(f))^2 / \sum (d_k(f)^2)
+                # K_eff(f) = (\\sum d_k(f))^2 / \\sum (d_k(f)^2)   # FIX (Review): '\\s' war ungueltige Escape-Sequenz (SyntaxWarning)
                 # Alternatively, for strict Thomson windowing, sum the active weights directly:
                 K_optimal_per_freq = np.sum(weights_sq, axis=0)
                 
@@ -3731,8 +3008,19 @@ class FrqFilter:
             
             print( 'Input Variables are:...\nshape of SingleTaperPeriodgram: {}'.format( np.shape( SingleTaperPeriodgram)))
         #sc = 0.1
+        ######################################################################
+        # ###### FRAGE (Review) - ANFANG ######
+        # EstWChg wird mit Zufallszahlen initialisiert (nicht reproduzierbar, kein
+        # Seed). EstW wird in der Schleife zwar aktualisiert, aber nirgends mehr
+        # zur Berechnung von EstSp verwendet (der Aufruf von self.EstSpec ist
+        # auskommentiert) und am Ende nicht zurueckgegeben. Effektiv bestimmt nur
+        # die Schleife ueber actNumOfSlep das Ergebnis. Ist das so gewollt?
+        # Ausserdem: in ( ... ) * 0.5 + rand* 0.5 - 0.5 heben sich die
+        # Konstanten auf -> EstWChg = rand* 0.5.
+        ######################################################################
         InitWeigh = np.ones( (len( SingleTaperPeriodgram), ), dtype = complex)
         EstWChg = np.ones( (len( SingleTaperPeriodgram), ), dtype = float)*0.5 + ( np.random.sample( len( SingleTaperPeriodgram))*0.5) - 0.5#1e-2
+        # ###### FRAGE (Review) - ENDE ######
         EstW = InitWeigh# - ( np.abs( np.random.sample( len( InitWeigh))* sc - 0.5)*0.2 + 1j* np.abs( np.random.sample( len( InitWeigh))* sc - 0.5)*0.2)
         #print( 'EstW: {}'.format( EstW))
         #EstSp = self.EstSpec( EstW, SingleTaperPeriodgram)
@@ -3791,7 +3079,10 @@ class FrqFilter:
         twoNW = float( self.len* self.dt* BW) # from scipy doc(https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.dpss.html): Standardized half bandwidth corresponding to 2*NW = BW/f0 = BW*N*dt where dt is taken as 1
         if( self.debug):#self.debug):
             print( 'twoNW', twoNW)
+        # ###### FRAGE (Review): identischer Aufruf wie wenige Zeilen oberhalb (gleiches
+        # actNumOfSlep, gleiche Daten) -> doppelte Rechenzeit. Kann der erste entfallen?
         EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
+        EstSp = EstSp.flatten() # FIX (Review): 1D erzwingen (siehe unten)
         #_, ratios = dpss( [N, M][self.axis], twoNW, actNumOfSlep, norm = 'approximate', return_ratios = True)
         normedRatios = ratios/ np.max( ratios)
         lgRatios = np.log10( normedRatios)
@@ -3818,7 +3109,7 @@ class FrqFilter:
         
         MnErr = np.abs( np.var( fft.ifft( fft.ifftshift( EstSp))))# - fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) ))
         if( True):#self.debug):
-            print( 'Derived initial MnErr to: {}'.format( MnErr))
+            if( self.debug): print( 'Derived initial MnErr to: {}'.format( MnErr))   # Review 5: nur mit debug
         OldErr = 3.0* MnErr# + 10.0**(19.0)
         ErrorZero = OldErr
         OldOldErr = OldErr + 1.0
@@ -3868,10 +3159,12 @@ class FrqFilter:
                     print( 'poly: {}'.format( poly))
                 #input()
                 
+            # FIX (Review)-Hinweis: 'else: OldErr > MnErr' war eine wirkungslose Anweisung
+            # (Vergleich ohne Zuweisung), baklenofInd wird nirgends verwendet.
             if( OldErr > MnErr):
                 baklenofInd = len( ratios) + 1
-            else:
-                OldErr > MnErr
+            #else:
+            #    OldErr > MnErr
             OldOldErr = OldErr
             OldErr = MnErr
             
@@ -3891,6 +3184,7 @@ class FrqFilter:
             #EstSp = self.EstSpec( EstW, EstSp.flatten())
             #EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( EstSp.flatten())) )
             EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
+            EstSp = EstSp.flatten() # FIX (Review): 1D erzwingen, sonst bei axis == 0 (L,1) -> Broadcasting zu (L,L) in SgnWeigh/EstWeigh
             
             #SgnWeigh = np.sign( np.abs( SingleTaperPeriodgram) - np.abs( EstSp))* np.sign( poly[0])
             SgnWeigh = np.sign( bakpoly[0])* np.sign( poly[0])* np.sign( np.abs( SingleTaperPeriodgram) - np.abs( EstSp))#np.ones( ( len( SingleTaperPeriodgram), ), dtype = float)
@@ -3982,7 +3276,7 @@ class FrqFilter:
         
         
         NumOfEigVals = len( ind)
-        print( 'final amount of slepians derived: {}'.format( NumOfEigVals))
+        if( self.debug): print( 'final amount of slepians derived: {}'.format( NumOfEigVals))   # Review 5: nur mit debug
         #EstimateSpec = SingleTaperPeriodgram
         
         EstimateSpec = EstSp#EstimateSpec[ 0,:]
@@ -3992,8 +3286,20 @@ class FrqFilter:
         Average two samples to remove ringing behaviour in spectra
         """
         EstimateSpec = tapered
+        ######################################################################
+        # ###### FRAGE (Review) - ANFANG ######
+        # Mittelung von Bin k und k+1 verschiebt das Spektrum um einen HALBEN
+        # Frequenzbin nach unten (Peak bei f erscheint zwischen f und f + df,
+        # wird aber f zugeordnet), und komplexe Werte benachbarter Bins mit
+        # unterschiedlicher Phase loeschen sich teilweise aus. Symmetrisch und
+        # ohne Verschiebung waere z.B. [0.25, 0.5, 0.25]:
+        #     x = EstimateSpec.flatten()
+        #     out = 0.25* np.hstack( ( x[0], x[:-1])) + 0.5* x + 0.25* np.hstack( ( x[1:], x[-1]))
+        # Gewuenscht?
+        ######################################################################
         out = EstimateSpec.flatten() + np.hstack( ( EstimateSpec.flatten()[1:], EstimateSpec.flatten()[-1]))#tapered.flatten()
         out = out/2.0
+        # ###### FRAGE (Review) - ENDE ######
         """
         end
         """
@@ -4015,1501 +3321,986 @@ class FrqFilter:
         return NumOfEigVals, out
     
     
-    def __MySlepianApproachMag__( self):
-        
-        from scipy.signal.windows import dpss
-        #self.debug = True
-        #fmin = 1.0/ np.max( np.shape( self.data))/ self.dt
-        
+    
+    def __SlepTapers__( self, L, NW, n):
+        """
+        DPSS-Taper (n, L), normiert auf mittlere Leistung 1 (mean( v**2) = 1),
+        und Konzentrationsverhaeltnisse. Gecacht, weil __SlepProd__ je Reihe
+        aufgerufen wird.
+        """
+        key = ( int( L), float( NW), int( n))
+        cache = self.__dict__.setdefault( '_dpss_cache', {})
+        if( key not in cache):
+            v, ratios = dpss( int( L), float( NW), int( n), return_ratios = True)  # L2-Norm 1
+            v = np.atleast_2d( v)* np.sqrt( L)                                  # mean( v**2) = 1
+            cache[key] = ( v, np.atleast_1d( ratios))
+        return cache[key]
+
+    
+
+    def __SlepScale__( self, W = None, n = None):
+        """
+        AmplitudeScale fuer den Slepian-Ansatz, konsistent zu __myFFTproc__:
+            sqrt( fmin* dt**2)/ WindowScale
+        Ohne aug: WindowScale = 1 (die DPSS-Taper sind auf mean( v**2) = 1 normiert).
+        Mit aug ( FIX Review 4): die Taper gewichten die Mitte (= Original) staerker
+        als die Parzen-Erweiterungen; deshalb
+            WindowScale = sqrt( sum_k r_k* mean( v_k**2* pw**2)/ sum_k r_k)
+        mit pw = self.AugPowerWeights und r_k = Konzentrationsverhaeltnisse.
+        W, n ... wie in __SlepProd__ (Default 5 bzw. self.NumOfSlep)
+        """
+        tax = self.axis if( np.ndim( self.augdata) == 2) else 0
+        if( self.aug):
+            pw = getattr( self, 'AugPowerWeights', None)
+            if( pw is not None and len( pw) == self.len):
+                pw2 = np.asarray( pw, dtype = float)**2
+                NW = float( 5.0 if( W is None) else W)
+                nn = max( int( np.ceil( self.NumOfSlep if( n is None) else n)), 1)
+                v, ratios = self.__SlepTapers__( self.len, NW, nn)
+                self.WindowScale = np.sqrt( np.sum( ratios* np.mean( v**2* pw2[np.newaxis, :], axis = 1))/ np.sum( ratios))
+            else:
+                warnings.warn( '__SlepScale__: keine AugPowerWeights -> WindowScale aus dem Energieverhaeltnis (ungenau)')
+                org = self.data - self.avg
+                e_org = np.nansum( np.abs( org)**2)/ org.shape[tax]
+                e_aug = np.nansum( np.abs( self.augdata)**2)/ self.len
+                self.WindowScale = np.sqrt( e_aug/ e_org) if( e_org > 0) else 1.0
+        else:
+            self.WindowScale = 1.0
+        self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)/ self.WindowScale
+        return self.AmplitudeScale
+    def __SlepProd__( self, n, RefSpec, W = 5, weighted = True):
+        """
+        Multitaper-Amplitudendichte einer Reihe (A/sqrt( Hz), fftshift) mit der
+        Phase der ungefensterten FFT.
+
+        n        ... Anzahl Slepian-Taper (sinnvoll: n <= 2* W - 1)
+        RefSpec  ... 1D-Zeitreihe (augmentiert, mittelwertfrei); trotz des Namens
+                     eine Zeitreihe, nicht ein Spektrum
+        W        ... Halbbandbreite in Frequenzaufloesungen: Glaettung +- W* fmin
+        weighted ... Leistungen der Taper mit ihren Konzentrationsverhaeltnissen
+                     (Eigenwerten) gewichten
+
+        Rueckgabe: Spektrum in der Form von RefSpec bzw. ( L, 1) / ( 1, L), ratios
+        """
+        n = max( int( np.ceil( n)), 1)
+        d = np.asarray( RefSpec).ravel()
+        if( np.any( np.isnan( d))):
+            raise self.MyException( 'Zeitreihe enthaelt NaN')
+        L = len( d)
+
+        self.len = np.shape( self.augt)[0]
+        self.fnyq = 1.0/ 2.0/ self.dt
+        self.fmin = 1.0/ float( self.len)/ self.dt
+        if( L != self.len):
+            raise ValueError( '__SlepProd__: Reihenlaenge {} != len( augt) {}'.format( L, self.len))
+
+        ######################################################################
+        # FRAGE (Review) - geloest: Bandbreite
+        # scipy: dpss( M, NW, Kmax), NW = Zeit-Halbbandbreiten-Produkt, 2 NW = BW* N* dt.
+        # Mit BW = 2* W* fmin ist N* dt* BW = 2 W -> das ist 2 NW, nicht NW.
+        # Bisher wurde 2 W = 10 als NW uebergeben (doppelte Glaettung).
+        # Jetzt NW = W: Glaettung +- W* fmin, gut konzentrierte Taper: 2 NW - 1.
+        ######################################################################
+        NW = float( W)
+        if( n > int( 2* NW) - 1):
+            warnings.warn( '__SlepProd__: {} Taper > 2 NW - 1 = {}; die hoeheren Taper sind schlecht '
+                           'konzentriert (Leakage). W erhoehen oder n verringern.'.format( n, int( 2* NW) - 1))
+        slep, ratios = self.__SlepTapers__( L, NW, n)
+        if( self.debug):
+            print( '__SlepProd__: L = {}, NW = {}, n = {}, ratios = {}'.format( L, NW, n, ratios))
+
+        # Phase der ungefensterten FFT (exp( 1j* angle) vermeidet 0/0)
+        phase = np.exp( 1j* np.angle( fft.fft( d)))
+
+        ######################################################################
+        # FRAGE (Review) - geloest: Mittelung
+        # Mittelwert der Leistungen (mit Eigenwerten gewichtet) statt Median:
+        # erwartungstreu. Der Median einer chi^2-Groesse ist zu klein (bei
+        # 2 Freiheitsgraden Faktor ln 2 ~ 0.69 in der Leistung, d.h. -1.6 dB),
+        # und dieser Faktor haengt bei wenigen Tapern auch noch von n ab.
+        # self.slepScale entfaellt: die Taper sind auf mean( v**2) = 1 normiert,
+        # damit gilt dieselbe Skalierung wie in __myFFTproc__.
+        ######################################################################
+        Y = fft.fft( slep* d[np.newaxis, :], axis = 1)* self.AmplitudeScale   # ( n, L)
+        P = np.abs( Y)**2.0
+        wts = ratios if( weighted) else np.ones( len( ratios))
+        S = np.sum( wts[:, np.newaxis]* P, axis = 0)/ np.sum( wts)
+        spec = fft.fftshift( np.sqrt( S)* phase)
+
+        # FIX (Review): toten Block 'if( False):' (Kalibrierung per polyfit) entfernt.
+        if( np.ndim( RefSpec) == 2):
+            spec = spec.reshape( np.shape( RefSpec))
+        return spec, ratios
+ 
+    
+ 
+    def __MySlepianApproachMag__( self, W = 5):
+        """
+        Multitaper-Spektrum (A/sqrt( Hz), fftshift) -> self.fdataSlep,
+        gleiche Form und Orientierung wie self.augdata.
+
+        Fuer die Ruecktransformation: self.filtfdata = ( gefiltertes) self.fdataSlep,
+        dann __myInvFFTProc__ und __Ret2OldLen__ (wie bei __myFFTproc__).
+        """
+        self._Ret2OldDone = False   # neuer Durchlauf -> __Ret2OldLen__ darf wieder laufen
         if( self.despike):
-            print( 'Despiking data...')
+            if( self.debug): print( 'Despiking data...')   # Review 5: nur mit debug
             self.DeSpike()
             self.data, changeind = self.despdata, self.newchgind
-            if( self.debug):
-                plt.close()
-                plt.plot( self.t, self.data.T, alpha = 0.2, label = 'self.data after DeSpike routine')
-                plt.show()
-                #sys.exit()
-        
-        if( self.debug):
-            print( 'shape of self.t is:\t{}'.format( np.shape( self.t)))
-        
+
+        tax = self.axis if( self.data.ndim == 2) else 0
+
+        # FIX (Review): Mittelwert IMMER abziehen (wie __myFFTproc__). Bisher ohne
+        # aug nicht -> __Ret2OldLen__ hat self.avg dann ein zweites Mal addiert.
+        self.avg = np.nanmean( self.data, axis = tax, keepdims = True)
         if( self.aug):
-            """ if there is some field augmentation applied"""
-            #self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.FIELDAUGMENT( self.t, self.data)
-            self.avg = np.atleast_2d( np.nanmean( self.data, axis = self.axis)).T
-            if( self.debug):
-                print( 'self.axis', self.axis)
-                print( 'np.shape( self.avg)', np.shape( self.avg))
-                print( 'np.shape( self.data)', np.shape( self.data))
-                for el in self.data:
-                    print( 'el in self.data is: {}'.format( el))
-                
-                #sys.exit()
-            if( self.axis == 0):
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-            if( self.axis == 1):
-                #self.FIELDAUGMENT( self.t, self.data - self.avg.T)
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-                #self.augdata = self.augdata.T
-            
+            self.FIELDAUGMENT( self.t, self.data - self.avg)
         else:
-            """ if there is no field augmentation applied"""
-            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.t, self.data, 0, self.shape[self.axis] - 1
-        
-        
-        if( self.aug):
-            self.taper = np.ones( ( self.augleng, ))
-        else:
-            try:
-                tempwin = sg.windows.hanning( self.len)
-            except:
-                tempwin = sg.windows.hann( self.len)
-            self.taper = tempwin
-            
-        if( self.debug):
-            print( 'shape of self.t is:\t{}'.format( np.shape( self.t)))
-            print( 'shape of self.augt is:\t{}'.format( np.shape( self.augt)))
-            print( 'np.shape( self.data)', np.shape( self.data))
-            print( 'shape of self.augdata is:\t{}'.format( np.shape( self.augdata)))
-            print( 'self.orgStartInd is:\t{}'.format( self.orgStartInd))
-            print( 'self.orgEndInd is:\t{}'.format( self.orgEndInd))
-        dump = self.augdata
-        #if( np.shape( dump)[0] == np.shape( self.data)[1] or np.shape( dump)[1] == np.shape( self.data)[0]):
-        #    self.augdata = dump.T
-        #    dump = self.augdata
-        if( self.debug):
-            print( 'shape of dump: {}'.format( np.shape( dump)))
-        """
-        
-        derive frequency axis cause field-augmentation has to be concerned
-        
-        """
-        
+            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = \
+                self.t, self.data - self.avg, 0, np.shape( self.data)[tax]
+
         self.len = np.shape( self.augt)[0]
-        SqrtLen = int( np.floor( np.sqrt( self.len)))
         self.fnyq = 1.0/ 2.0/ self.dt
-        if( self.debug):
-            print( 'self.len is: {}'.format( self.len))
         self.fmin = 1.0/ float( self.len)/ self.dt
         self.__faxis__()
-        
-        
-        N, M = np.shape( dump)
-        
+        self.faxis_min = np.min( self.faxis[self.posind])
         if( self.debug):
-            print( 'Length for dpss: {}'.format( [N, M][self.axis]))
-            print( 'N, M', N, M)
-        #slep = dpss( [N, M][self.axis], 5, self.NumOfSlep, norm = 2)
-        ### defined bandwidth of signals to be averaged as a factor to be  multiplied to BW
-        ### For example a W = 24 with a sample length of 86400 seconds that you average over
-        ### one hour of samples along that one day
-        W = 5        
-        BW = 2.* self.fmin* W 
-        twoNW = float( self.len* self.dt* BW) # from scipy doc(https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.dpss.html): Standardized half bandwidth corresponding to 2*NW = BW/f0 = BW*N*dt where dt is taken as 1
-        if( self.debug):#self.debug):
-            print( 'twoNW', twoNW)
-            #sys.exit()
-        
-        Initfdata = fft.fftshift( fft.fft( self.augdata, axis = self.axis))
-        
-        if( self.debug):
-            if( self.axis == 0):
-                plt.loglog( self.faxis[self.posind], np.abs( Initfdata[self.posind, :]), alpha = 0.3, label = 'initfdata')
-            elif( self.axis == 1):
-                plt.loglog( self.faxis[self.posind], np.abs( Initfdata[:, self.posind]).T, alpha = 0.3, label = 'initfdata')
-                #plt.loglog( self.faxis[self.posind], np.abs( Initfdata[0, self.posind]).T, alpha = 0.3, label = 'initfdata')
-                #plt.loglog( self.faxis[self.posind], np.abs( b[self.posind]).T, alpha = 0.3, label = 'Estimated spectrum')
-        #if( self.debug and self.axis == 1):
-        #    print( 'shape of self.fdataMag is:\t{}'.format( np.shape( self.fdataMag)))
-        #    print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-        #    plt.loglog( self.faxis[self.posind], np.abs( self.fdataMag[:, self.posind].T))
-        #    #plt.plot( self.faxis, np.abs( self.fdataMag))
-        if( self.debug):
-            plt.grid( which = 'both')
-            plt.legend( loc = 'best')
-            plt.show()
-            sys.exit()
-        if( self.debug):
-            print( 'shape of inital fdata: {}'.format( np.shape( Initfdata)))
-            #sys.exit()
+            print( 'shape of self.augdata: {}, len = {}, fmin = {}'.format(
+                   np.shape( self.augdata), self.len, self.fmin))
 
-        #######
-        # Trying to dynamically derive optimal amount of slepian windows according to "When Slepian Meets Fiedler: Putting a Focus on the Graph Spectrum - Van De Ville, Demesmaeker, Preti, 2017 IEEE Paper"
-        #######
-        #self.debug = True
+        # FIX (Review): kein Hann-Fenster - die DPSS-Taper ersetzen es, und die
+        # Phase stammt aus der ungefensterten FFT. Bisher: self.augleng (nicht
+        # definiert) bzw. hanning( self.len) mit noch altem self.len.
+        # Die Ruecktransformation darf daher NICHT durch ein Fenster teilen.
+        taper = np.ones( ( self.len, ))
+        self.TimeWindow = None
+        self.taper = np.atleast_2d( taper).T      # bisherige Form (len, 1)
+
         if( self.DynNumOfSlep):
-            
-            #sys.exit()
-            if( self.debug):
-                print( np.shape( self.data))
-            
-            print( 'Testing for best amount of slepian windows...')
-            
-            
-            AllNOpt, AllEstSpec = [], []
-            RefSpectra = fft.fftshift( fft.fft( self.augdata, axis = self.axis), axes = self.axis)
-            for el in RefSpectra:
-                
-                nOpt, EstSpec = self.ThomsonMultitaperAdj( el)#* slep)
+            if( self.debug): print( 'Testing for best amount of slepian windows...')   # Review 5: nur mit debug
+            AllNOpt = []
+            RefSpectra = fft.fftshift( fft.fft( self.augdata, axis = tax), axes = tax)
+            rows = np.atleast_2d( RefSpectra) if( RefSpectra.ndim == 1) else \
+                   ( RefSpectra.T if( tax == 0) else RefSpectra)
+            for el in rows:
+                nOpt, EstSpec = self.ThomsonMultitaperAdj( el)
                 AllNOpt.append( nOpt)
-                AllEstSpec.append( EstSpec)
-            
-            if( self.debug):
-                print( 'self.axis', self.axis)
-                #print( 'reference:\n{}'.format( reference))
-                #print( 'shape of reference:\n{}'.format( np.shape( reference)))
-            if( self.debug):
-                plt.close()
-                for k, ( al, bl, nTap) in enumerate( zip( RefSpectra, AllEstSpec, AllNOpt)):
-                    #plt.loglog( self.faxis[self.posind], np.abs( el)[self.posind], alpha = 0.3, label = 'adjusted slepian windowed spec {}'.format( k))
-                    plt.loglog( self.faxis[self.posind], np.abs( bl)[self.posind], alpha = 0.3, label = 'EstSpec pos {} with {} slepian tapers'.format( k, nTap))
-                    plt.loglog( self.faxis[self.posind], np.abs( al)[self.posind], alpha = 0.3, label = 'RefSpectra pos {}'.format( k))
-                    plt.legend( loc= 'best')
-                    plt.grid( which = 'both')
-                    plt.show()
-                for k, ( al, bl, nTap) in enumerate( zip( RefSpectra, AllEstSpec, AllNOpt)):
-                    #plt.loglog( self.faxis[self.posind], np.abs( el)[self.posind], alpha = 0.3, label = 'adjusted slepian windowed spec {}'.format( k))
-                    plt.loglog( np.abs( self.faxis[self.negind]), np.abs( bl)[self.negind], alpha = 0.3, label = 'EstSpec neg {} with {} slepian tapers'.format( k, nTap))
-                    plt.loglog( np.abs( self.faxis[self.negind]), np.abs( al)[self.negind], alpha = 0.3, label = 'RefSpectra neg {}'.format( k))
-                    plt.legend( loc= 'best')
-                    plt.grid( which = 'both')
-                    plt.show()
-                #sys.exit()
-            
-            
-                    
-                
-            #condition = mymat > bound
-            #print( condition)
-            #sys.exit()
-            #oldn = np.max( [oldn, newn])#len(eigvals)#* 2
-            self.NumOfSlep = np.max( AllNOpt)
-            
-            print( 'Dynamically derived number of slepian windows: {}'.format( self.NumOfSlep))
-            #sys.exit()
-            self.debug = False
-            if( self.NumOfSlep == 0):
-                self.NumOfSlep = self.NumOfSlep + 1
-            #print( 'self.dt', self.dt)
-            #print( 'self.len', self.len)
-            
-        self.fdataMag = []
-        for el in self.augdata:
-            dummy, _ = self.__SlepProd__( self.NumOfSlep, el)
-            self.fdataMag.append( dummy.flatten())
-        self.fdataMag = np.array( self.fdataMag, dtype = complex).reshape( np.shape( self.augdata))
-        
-        #self.fdataMag = fdata.T
-        
+            self.NumOfSlep = max( int( np.max( AllNOpt)), 1)
+            if( self.debug): print( 'Dynamically derived number of slepian windows: {}'.format( self.NumOfSlep))   # Review 5: nur mit debug
+        self.__SlepScale__( W = W, n = self.NumOfSlep)   # FIX (Review 4): nach Festlegung von NumOfSlep
+
+        if( np.ndim( self.augdata) == 1):
+            self.fdataSlep, self.SlepRatios = self.__SlepProd__( self.NumOfSlep, self.augdata, W = W)
+        else:
+            rows = self.augdata.T if( tax == 0) else self.augdata
+            out = np.empty( rows.shape, dtype = complex)
+            for k, el in enumerate( rows):
+                out[k], self.SlepRatios = self.__SlepProd__( self.NumOfSlep, el, W = W)
+            self.fdataSlep = out.T if( tax == 0) else out
+        assert( np.shape( self.fdataSlep) == np.shape( self.augdata))
+
         if( self.debug):
-            print( 'shape of self.fdataMag is:\t{}'.format( np.shape( self.fdataMag)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            if( self.axis == 0):
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataMag[self.posind, :]), alpha = 0.2, label = 'self.fdataMag')
-            elif( self.axis == 1):
-                for k, ( al, bl, nTap) in enumerate( zip( RefSpectra, self.fdataMag, AllNOpt)):
-                    plt.loglog( self.faxis[self.posind], np.abs( bl)[self.posind], alpha = 0.3, label = 'EstSpec pos {} with {} slepian tapers'.format( k, nTap))
-                    plt.loglog( self.faxis[self.posind], np.abs( al)[self.posind], alpha = 0.3, label = 'RefSpectra pos {}'.format( k))
-                    plt.legend( loc= 'best')
-                    plt.grid( which = 'both')
-                    plt.show()
-            sys.exit()
-        #if( self.debug and self.axis == 1):
-        #    print( 'shape of self.fdataMag is:\t{}'.format( np.shape( self.fdataMag)))
-        #    print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-        #    plt.loglog( self.faxis[self.posind], np.abs( self.fdataMag[:, self.posind].T))
-        #    #plt.plot( self.faxis, np.abs( self.fdataMag))
-        if( self.debug):
+            F = np.abs( self.fdataSlep)
+            plt.loglog( self.faxis[self.posind], F[self.posind] if( F.ndim == 1 or tax == 0) else F[:, self.posind].T,
+                        alpha = 0.3)
             plt.grid( which = 'both')
-            plt.legend( loc = 'best')
             plt.show()
-            sys.exit()
         if( self.aug):
             self.taper = self.taper[self.orgStartInd: self.orgEndInd]
-        return #self.faxis, self.fdataMag
+        return
+
     
-    
-    
-    def __MySlepianApproachAng__( self):
-        
-        from scipy.signal.windows import dpss
-        
-        #fmin = 1.0/ np.max( np.shape( self.data))/ self.dt
-        if( self.despike):
-            print( 'Despiking data...')
-            self.DeSpike()
-            self.data, changeind = self.despdata, self.newchgind
-            if( self.debug):
-                plt.close()
-                plt.plot( self.t, self.data.T, alpha = 0.2, label = 'self.data after DeSpike routine')
-                plt.show()
-                #sys.exit()
-        if( self.debug):
-            print( 'shape of self.t is:\t{}'.format( np.shape( self.t)))
-        if( self.aug):
-            """ if there is some field augmentation applied"""
-            #self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.FIELDAUGMENT( self.t, self.data)
-            self.avg = np.nanmean( self.data, axis = self.axis)
-            if( self.axis == 0):
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-            if( self.axis == 1):
-                self.FIELDAUGMENT( self.t, self.data - self.avg)
-                self.augdata = self.augdata
-            
-        else:
-            """ if there is no field augmentation applied"""
-            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.t, self.data, 0, self.shape[self.axis] - 1
-        if( self.debug):
-            print( 'shape of self.t is:\t{}'.format( np.shape( self.t)))
-            print( 'shape of self.augt is:\t{}'.format( np.shape( self.augt)))
-            print( 'shape of self.augdata is:\t{}'.format( np.shape( self.augdata)))
-            print( 'self.orgStartInd is:\t{}'.format( self.orgStartInd))
-            print( 'self.orgEndInd is:\t{}'.format( self.orgEndInd))
-        dump = self.augdata
-        #if( np.shape( dump)[0] == np.shape( self.data)[1] or np.shape( dump)[1] == np.shape( self.data)[0]):
-        #    self.augdata = dump.T
-        #    dump = self.augdata
-        if( self.debug):
-            print( 'shape of dump: {}'.format( np.shape( dump)))
+
+    def __SlepGainToFFT__( self, filtfdataMag = None, eps = 1e-12):
         """
-        
-        derive frequency axis cause field-augmentation has to be concerned
-        
+        Filterwirkung aus dem Slepian-Spektrum auf das FFT-Spektrum uebertragen,
+        damit die Zeitreihe korrekt ruecktransformiert werden kann.
+
+        Das Multitaper-Spektrum ist eine (geglaettete) Schaetzung der spektralen
+        Dichte, KEINE umkehrbare Transformation: ifft( fdataMag) ergibt auch ohne
+        Filter nicht die Originalreihe (Peaks werden ueber +- W* fmin verschmiert,
+        die Phase der Nachbarbins passt nicht dazu). Deshalb:
+            Gain G( f) = |filtfdataMag|/ |fdataMag|      (reell, >= 0)
+            self.filtfdata = G* self.fdataFFT               (FFT-Spektrum, A/sqrt( Hz))
+        Danach wie gewohnt __myInvFFTProc__ und __Ret2OldLen__.
+
+        Voraussetzung: __MySlepianApproachMag__ und danach __myFFTproc__ mit
+        derselben aug-Einstellung (gleiche Laenge und Orientierung); __myFFTproc__
+        zuletzt, damit AmplitudeScale/TimeWindow zum FFT-Spektrum gehoeren.
+
+        eps ... RELATIVE Schwelle ( FIX Review 4): Bins mit |fdataSlep| <=
+                eps* max( |fdataSlep|) (je Komponente) erhalten den Gain 0.
+                Vorher absolut: bei Daten in Tesla (~1e-13 T/sqrt( Hz)) war
+                der Gain ueberall 0 und die gefilterte Reihe Null.
         """
-        
-        self.len = np.shape( self.augt)[0]
-        self.fnyq = 1.0/ 2.0/ self.dt
-        if( self.debug):
-            print( 'self.len is: {}'.format( self.len))
-        self.fmin = 1.0/ float( self.len)/ self.dt
-        self.__faxis__()
-        if( False):
-            if( self.PeriodAxis):
-                #self.faxis = 1.0/ np.hstack( ( np.arange( -self.fnyq - self.fmin,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                self.faxis = 1.0/ np.arange( -self.fnyq, self.fnyq, self.fmin)
-                self.posind = np.argwhere( self.faxis >= 1.0/ self.fnyq).flatten()#[0]
-                self.negind = np.argwhere( self.faxis <= -1.0/ self.fnyq).flatten()#[0]
-            else:
-                #self.faxis = np.hstack( ( np.arange( -self.fnyq - self.fmin,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                self.faxis =  np.arange( -self.fnyq, self.fnyq, self.fmin)
-                self.posind = np.argwhere( self.faxis >= self.fmin).flatten()#[0]
-                self.negind = np.argwhere( self.faxis <= self.fmin).flatten()#[0]
-        N, M = np.shape( dump)
-        if( self.debug):
-            print( 'Length for dpss: {}'.format( [N, M][self.axis]))
-        #slep = dpss( [N, M][self.axis], 5, self.NumOfSlep, norm = 2)
-        BW = 2.0*self.fmin
-        twoNW = int( self.len* self.dt* BW) # from scipy doc(https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.dpss.html): Standardized half bandwidth corresponding to 2*NW = BW/f0 = BW*N*dt where dt is taken as 1
-        if( self.debug):
-            print( 'self.NumOfSlep', self.NumOfSlep)
-        #sys.exit()
-        slep = dpss( [N, M][self.axis], twoNW, self.NumOfSlep, norm = 'approximate')
-        #if( self.axis == 1):
-        #    slep = slep.T
-        if( self.debug):
-            print( 'shape of slep is: {}'.format( np.shape( slep)))
-        fdata = np.zeros( ( N, M), dtype = complex)
-        if( self.debug):
-            classicfdata = np.copy( fdata)
-        
-        if( self.axis == 0):
-            for k, d in enumerate( dump.T):
-                #print( 'shape of d is: {}'.format( np.shape( d)))
-                #print( 'shape of slep is: {}'.format( np.shape( slep)))
-                #print( 'shape of d* slep is: {}'.format( np.shape( d* slep)))
-                #print( 'mean of d[{}] with nans is: {}'.format( k, np.mean( d)))
-                #print( 'isnan of d in dump is: {}'.format( np.isnan( d)))
-                if( np.any( np.isnan( d))):
-                    #print( "[{}]-th column has some nan's".format( k, d))
-                    raise self.MyException( "[{}]-th column has some nan's".format( k, d))
-                if( self.debug):
-                    print( 'shape of d is: {}'.format( np.shape( d)))
-                dummy = ( d* slep).T
-                if( self.debug):
-                    print( 'shape of d* slep is: {}'.format( np.shape( dummy)))
-                #fdata[k,:] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis) * np.sqrt( self.fmin)), axis = 1)
-                #fdata[:, k] = np.nanmean( np.angle( fft.fft( dummy, axis = self.axis)), axis = 1)
-                pureFFT = fft.fft( dummy, axis = self.axis)
-                fdata[:, k] = np.nanmean( pureFFT.real, axis = 1) + 1j* np.nanmean( pureFFT.imag, axis = 1)
-                #print( 'mean of fdata[:, {}] with nans is: {}'.format( k, np.mean( fdata[:, k])))
-                if( self.debug):
-                    classicfdata[:,k] = fft.fft( d* sg.parzen( len(d)), axis = self.axis)
-            #print( 'shape of fData in MySlepianApproach is:\n\t{}'.format( np.shape( fData)))
-            #sys.exit()
-        elif( self.axis == 1):
-            for k, d in enumerate( dump):
-                #print( 'shape of d is: {}'.format( np.shape( d)))
-                #print( 'shape of slep is: {}'.format( np.shape( slep)))
-                #print( 'shape of d* slep is: {}'.format( np.shape( d* slep)))
-                #print( 'mean of d[{}] with nans is: {}'.format( k, np.mean( d)))
-                #print( 'isnan of d in dump is: {}'.format( np.isnan( d)))
-                if( np.any( np.isnan( d))):
-                    #print( "[{}]-th column has some nan's".format( k, d))
-                    raise self.MyException( "[{}]-th column has some nan's".format( k, d))
-                if( self.debug):
-                    print( 'shape of d is: {}'.format( np.shape( d)))
-                dummy = ( d* slep)
-                if( self.debug):
-                    print( 'shape of d* slep is: {}'.format( np.shape( dummy)))
-                #fdata[k,:] = np.nanmean( np.abs( fft.fft( dummy, axis = self.axis) * np.sqrt( self.fmin)), axis = 1)
-                #fdata[k, :] = np.nanmean( np.angle( fft.fft( dummy, axis = self.axis)), axis = 0).T
-                pureFFT = fft.fft( dummy, axis = self.axis)
-                fdata[k, :] = ( np.nanmean( pureFFT.real, axis = 0) + 1j* np.nanmean( pureFFT.imag, axis = 0)).T
-                if( self.debug):
-                    classicfdata[k,:] = fft.fft( d* sg.parzen( len(d)), axis = self.axis).T
-            #print( 'shape of fData in MySlepianApproach is:\n\t{}'.format( np.shape( fData)))
-            #sys.exit()
-        self.fdataAng = fft.fftshift( fdata, axes = self.axis)
-        if( self.debug):
-            classicfdata = fft.fftshift( classicfdata, axes = self.axis)
-        #self.fdataMag = fdata.T
-        if( self.debug):
-            print( 'shape of self.fdataAng is:\t{}'.format( np.shape( self.fdataAng)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            if( self.axis == 0):
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng[self.posind, :]), label = 'Slepian-windowed')
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng.real[self.posind, :]), label = 'Slepian-windowed.real')
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng.imag[self.posind, :]), label = 'Slepian-windowed.imag')
-                if( self.debug):
-                    plt.loglog( self.faxis[self.posind], np.abs( classicfdata[self.posind, :]), alpha = 0.2, label = 'Parzens-windowed')
-            elif( self.axis == 1):
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng[:, self.posind]).T, label = 'Slepian-windowed')
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng.real[:, self.posind]).T, label = 'Slepian-windowed.real')
-                plt.loglog( self.faxis[self.posind], np.abs( self.fdataAng.imag[:, self.posind]).T, label = 'Slepian-windowed.imag')
-                if( self.debug):
-                    plt.loglog( self.faxis[self.posind], np.abs( classicfdata[:, self.posind]), alpha = 0.2, label = 'Parzens-windowed')
-        #if( self.debug and self.axis == 1):
-        #    print( 'shape of self.fdataMag is:\t{}'.format( np.shape( self.fdataMag)))
-        #    print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-        #    plt.loglog( self.faxis[self.posind], np.abs( self.fdataMag[:, self.posind].T))
-        #    #plt.plot( self.faxis, np.abs( self.fdataMag))
-        if( self.debug):
-            plt.grid(True)
-            plt.legend( loc='best')
-            plt.show()
-            #sys.exit()
-        return #self.faxis, self.fdataMag
+        Fm = self.fdataSlep
+        Ff = self.filtfdataMag if( filtfdataMag is None) else filtfdataMag
+        if( np.shape( Fm) != np.shape( self.fdataFFT) or np.shape( Ff) != np.shape( Fm)):
+            raise ValueError( '__SlepGainToFFT__: Formen passen nicht: fdataMag {}, filtfdataMag {}, fdata {}'.format(
+                              np.shape( Fm), np.shape( Ff), np.shape( self.fdataFFT)))
+        aFm = np.abs( Fm)
+        tax = self.axis if( np.ndim( Fm) == 2) else 0
+        thr = float( eps)* np.max( aFm, axis = tax, keepdims = True)   # je Komponente
+        thr = np.where( thr > 0, thr, np.finfo( float).tiny)
+        G = np.where( aFm > thr, np.abs( Ff)/ np.maximum( aFm, thr), 0.0)
+        self.SlepGain = G
+        self.filtfdata = G* self.fdataFFT
+        return self.filtfdata
     
     
     
-    def __myInvFFTProc__( self):
-        #self.filtdata = fft.ifft( fft.ifftshift( self.filtfdata.T/ np.sqrt( self.fmin), axes = self.axis), axis = self.axis)
-        #self.filtdata = fft.ifft( fft.ifftshift( self.filtfdata/ np.sqrt( self.fmin), axes = self.axis), axis = self.axis)
-        mag = np.abs( self.filtfdata)/ self.AmplitudeScale
-        ang = np.angle( self.filtfdata)
-        self.filtfdata = mag* np.exp( 1j* ang)
-        self.filtdata = fft.ifft( fft.ifftshift( self.filtfdata, axes = self.axis), axis = self.axis)
-        if( np.argmax( np.shape( self.taper)) == np.argmax( np.shape( self.filtdata))):
-            self.filtdata = self.filtdata/ ( self.taper + 1.0)
+    ##########################################################################
+    # Sims-Mittelung mit Slepian-Tapern (je Komponente, ueber Zeitintervalle)
+    #
+    # Je Komponente c und Zeitintervall s werden K Eigenspektren berechnet:
+    #     Y_k^s( f) = FFT( v_k* x_s)* sqrt( dt/ Lseg)          ( A/sqrt( Hz))
+    # Daraus die Kreuzspektren ZWISCHEN DEN TAPERN (nicht zwischen Komponenten):
+    #     C^s_kl( f) = Y_k^s( f)* conj( Y_l^s( f))              ( K x K, A^2/Hz)
+    # und deren Mittel ueber die Zeitintervalle (Sims: Mittelung von Kreuz-
+    # spektren statt einzelner Phasen):
+    #     C_kl( f) = mean_s C^s_kl( f)
+    #
+    # Warum das die Phase "mittelbar" macht: fuer einen Ton bei f0 gilt
+    # Y_k^s( f) ~ mu_s* U_k( f - f0). Die absolute Phase von mu_s (je Intervall
+    # anders) faellt in Y_k* conj( Y_l) heraus:
+    #     C^s_kl = |mu_s|^2* U_k( f - f0)* conj( U_l( f - f0))
+    # -> Phase und Betrag haengen nur noch von der Lage f - f0 ab und
+    # summieren sich ueber die Intervalle konstruktiv, auch wenn der Ton von
+    # Intervall zu Intervall eine andere Phase hat. Rauschen dagegen liefert
+    # im Mittel S( f)* I (Taper orthogonal) -> Nebendiagonale -> 0.
+    #
+    # Ausgewertet je Bin:
+    #   PSD  = gewichtete Spur ( Multitaper-Dichte, A^2/Hz, zweiseitig wie fdata)
+    #   Coh  = lambda_max( C)/ Spur( C): Anteil der kohaerenten (rang-1) Energie,
+    #          ~1 fuer einen stabilen Ton, klein fuer Rauschen
+    #   Off  = |sum_{k != l} C_kl|/ ( ( K - 1)* Spur): mittlere normierte
+    #          Taper-Kreuzkohaerenz (Betrag der gemittelten Nebendiagonale)
+    # und danach in log-verteilten Baendern (Parzen-gewichtet) zusammengefasst.
+    #
+    #Kommentar claude opus 5.5: 
+    # Bei magnetischen Zeitreihen gilt die Unterscheidung so: Ein „Ton“ ist ein Signal, 
+    # das über die Intervalle eine feste Frequenz und ein gleichbleibendes Muster hat. 
+    # Das sind meist technische Quellen oder streng periodische Naturvorgänge. 
+    # „Rauschen“ ist alles Stochastische und Breitbandige. Dazu gehört auch das 
+    # natürliche Feld, das man in der Magnetotellurik eigentlich messen will. 
+    # Dort ist das „Rauschen“ also das Nutzsignal und die Töne sind die Störung.
+    #Typische „Töne“ (hohes Coh):
+    # Stromnetz: 50 Hz und Oberwellen (100, 150 Hz …), sofern die Abtastrate reicht.
+    # Bahnstrom: In Österreich, Deutschland und der Schweiz 16,7 Hz samt Oberwellen. 
+    # Das ist oft die stärkste Linie im Spektrum.
+    #Technische Periodika: Kathodischer Korrosionsschutz, getaktete Gleichrichter, 
+    # Pumpen, Motoren, Taktgeber der Elektronik (z. B. 1-PPS von GPS), Heizzyklen im Sensor. 
+    # Pulsförmige Quellen erzeugen einen ganzen Oberwellenkamm, wie bei SSAFilterSpec.
+    #Tagesgang (Sq): 24 h und seine Harmonischen 12, 8 und 6 h, bei mehrtägigen
+    # Reihen auch Gezeitenanteile (z. B. 12,42 h). Damit sie als Töne erscheinen, müssen die Intervalle mehrere Tage lang sein.
+    # Typisches „Rauschen“ (Coh um 1/K):
+    #Natürliches Quellfeld: Variationen aus Magnetosphäre und Ionosphäre. 
+    # Sie sind breitbandig und stochastisch, im Spektrum grob rot. Das ist das MT-Nutzsignal.
+    # Sferics: Blitzentladungen oberhalb von etwa 1 Hz, als Summe vieler Ereignisse ebenfalls breitbandig.
+    # Sensorrauschen: Das Eigenrauschen von Fluxgate oder Induktionsspule, oft mit 1/f-Charakter bei tiefen Frequenzen.
+    # Breitbandige technische Störungen: Verkehr und Gleichstrombahnen erzeugen Sprünge und Transienten, aber keine feste Frequenz.
+    #Grenzfälle, bei denen Coh mittlere Werte zeigt:
+    # Geomagnetische Pulsationen (Pc1–Pc5): Sie sind schmalbandig, aber nur 
+    # zeitweise aktiv, z. B. Pc3 mit 10–45 s und Pc5 mit 150–600 s. Ist ein 
+    # Ereignis nur in wenigen Intervallen aktiv, steigt Coh mäßig an. Es ist 
+    # kein dauerhafter Ton, aber auch kein reines Rauschen.
+    # Schumann-Resonanzen (≈ 7,8, 14, 20 Hz): Das sind breite Resonanzen mit 
+    # niedriger Güte. Sie erscheinen als Buckel in der Dichte, erreichen aber 
+    # meist kein hohes Coh, weil ihre Energie stochastisch angeregt wird.
+    # Starke Einzelereignisse: Magnetische Stürme, Spikes oder Schaltvorgänge 
+    # dominieren einzelne Intervalle. Ein Ausreißer-Intervall kann Coh anheben, 
+    # ohne dass ein Ton vorliegt. DeSpike vorab hilft, ebenso ein Blick darauf, 
+    # ob der Wert über mehrere Teilzeiträume stabil bleibt.
+
+    #Praktisch für deine Auswertung:
+
+    #Hohes Coh bei einer festen Frequenz: Fast immer eine technische Störung, z. B. bei 16,7 oder 50 Hz, bei einem Vielfachen davon oder bei einer runden Frequenz der Elektronik. Das ist ein Kandidat zum Herausfiltern mit SSAFilterSpec oder einer Bandsperre.
+    #Breite Bereiche mit Coh an der Schwelle: Das natürliche Signal, das du behalten willst.
+    #Länge der Intervalle: Sie bestimmt, was überhaupt als Ton erkannt werden kann. Für Netz- und Bahnfrequenzen reichen Sekunden bis Minuten, für den Tagesgang braucht es Tage.
+    ##########################################################################
+ 
+    def SimsSlepian( self, seglen = None, overlap = 0.5, W = 4, K = None,
+                     bands_per_decade = 8, min_ratio = 0.999, prewhiten = 'ar1'):
+        """
+        seglen   ... Laenge eines Zeitintervalls in Samples (Default: 2**n mit
+                     ~ len/ 8, mindestens 64)
+        overlap  ... Ueberlappung der Intervalle (0 ... < 1)
+        W        ... Halbbandbreite der Taper in Bins des Intervalls (NW = W)
+        K        ... Anzahl Taper (Default: alle mit Konzentration >= min_ratio)
+        bands_per_decade ... log-Baender fuer die Bandmittelung
+        prewhiten ... 'ar1' : je Komponente rho = Lag-1-Autokorrelation schaetzen
+                              und x[n] - rho* x[n-1] analysieren (Standard)
+                      Zahl  : festes rho fuer alle Komponenten
+                      None  : kein Prewhitening
+                      Ohne Prewhitening erzeugt ein steiles rotes Spektrum
+                      Scheintoene bei tiefen Frequenzen (Test rho = 0.99:
+                      70 % Fehlalarme unter 0.5 Hz statt 1 %). Die Dichte wird
+                      danach mit 1/ |1 - rho e^(-i 2 pi f dt)|^2 zurueckskaliert,
+                      SimsPSD/ SimsAmp beziehen sich also auf die Originalreihe.
+ 
+        Ergebnis in der Orientierung von self.data, Frequenz entlang self.axis:
+        axis = 1 -> ( ncomp, nf), axis = 0 -> ( nf, ncomp), 1D -> ( nf,).
+        Formen unten fuer axis = 1 angegeben:
+            self.SimsFaxis  ( nf,)            Frequenzen >= 0 des Intervall-FFT
+            self.SimsC      ( ncomp, nf, K, K) gemittelte Taper-Kreuzspektren
+            self.SimsPSD    ( ncomp, nf)      Dichte A^2/Hz (zweiseitig wie fdata)
+            self.SimsAmp    ( ncomp, nf)      sqrt( PSD) in A/sqrt( Hz)
+            self.SimsCoh    ( ncomp, nf)      lambda_max/ Spur
+            self.SimsCohCrit                  99 %-Schwelle von SimsCoh fuer reines Rauschen
+            self.SimsOff    ( ncomp, nf)      normierte Taper-Kreuzkohaerenz
+            self.SimsBand   dict: 'fc', 'flo', 'fhi', 'psd', 'amp', 'coh', 'off', 'nbins'
+            self.SimsValid  ( nf,)            False fuer Bins innerhalb ( W + 1) Bins um
+                                              0 Hz bzw. Nyquist (dort grundsaetzlich
+                                              unzuverlaessig); SimsCoh/ SimsOff dort NaN
+            self.SimsRho    ( ncomp,)         verwendetes rho des Prewhitenings
+            self.SimsInfo   dict: seglen, nseg, K, NW, ratios, dof
+        """
+        x = np.asarray( self.data, dtype = float)
+        tax = self.axis if( x.ndim == 2) else 0
+        rows = np.atleast_2d( x) if( x.ndim == 1) else ( x if tax == 1 else x.T)
+        ncomp, N = rows.shape
+        if( np.any( np.isnan( rows))):
+            raise self.MyException( 'SimsSlepian: Daten enthalten NaN')
+        rows = rows - np.mean( rows, axis = 1, keepdims = True)
+        if( prewhiten is None):
+            rho = np.zeros( ncomp)
+        elif( isinstance( prewhiten, str) and prewhiten == 'ar1'):
+            rho = np.array( [ np.sum( r[1:]* r[:-1])/ np.sum( r* r) if np.any( r) else 0.0 for r in rows])
+            rho = np.clip( rho, -0.999, 0.999)
         else:
-            self.filtdata = self.filtdata/ ( self.taper.T + 1.0)
+            rho = np.full( ncomp, float( prewhiten))
+        if( np.any( rho != 0.0)):
+            rows = np.hstack( ( rows[:, :1], rows[:, 1:] - rho[:, np.newaxis]* rows[:, :-1]))
+ 
+        if( seglen is None):
+            seglen = max( 64, 2**int( np.round( np.log2( N/ 8.0))))
+        seglen = int( min( seglen, N))
+        step = max( int( round( seglen* ( 1.0 - overlap))), 1)
+        starts = np.arange( 0, N - seglen + 1, step)
+        nseg = len( starts)
+ 
+        NW = float( W)
+        kmax = max( int( 2* NW) - 1, 1)
+        v, ratios = dpss( seglen, NW, kmax, return_ratios = True)
+        v, ratios = np.atleast_2d( v), np.atleast_1d( ratios)
+        good = max( int( np.sum( ratios >= min_ratio)), 1)
+        K = good if( K is None) else int( min( K, kmax))
+        v, ratios = v[:K]* np.sqrt( seglen), ratios[:K]          # mean( v**2) = 1
+        if( K < 2):
+            warnings.warn( 'SimsSlepian: nur {} Taper -> keine Taper-Kreuzspektren'.format( K))
+ 
+        scale = np.sqrt( self.dt/ float( seglen))                 # wie AmplitudeScale
+        f = np.fft.rfftfreq( seglen, self.dt)
+        nf = len( f)
+        wk = ratios/ np.sum( ratios)
+ 
+        C = np.zeros( ( ncomp, nf, K, K), dtype = complex)
+        for c, r in enumerate( rows):
+            for s0 in starts:
+                seg = r[s0:s0 + seglen]
+                seg = seg - np.mean( seg)                          # Mittelwert je Intervall
+                Y = np.fft.rfft( v* seg[np.newaxis, :], axis = 1)* scale   # ( K, nf)
+                C[c] += np.einsum( 'kf,lf->fkl', Y, np.conj( Y))
+        C /= float( nseg)
+ 
+        # Prewhitening rueckgaengig machen (Dichte der Originalreihe)
+        H2 = np.abs( 1.0 - rho[:, np.newaxis]* np.exp( -2j* np.pi* f[np.newaxis, :]* self.dt))**2
+        C = C/ H2[:, :, np.newaxis, np.newaxis]
+        diag = np.real( np.einsum( 'cfkk->cfk', C))                # ( ncomp, nf, K)
+        psd = np.sum( diag* wk, axis = 2)
+        tr = np.sum( diag, axis = 2)
+        ev = np.linalg.eigvalsh( C)                                # aufsteigend
+        with np.errstate( divide = 'ignore', invalid = 'ignore'):
+            coh = ev[..., -1]/ tr
+            offsum = np.abs( np.sum( C, axis = ( 2, 3)) - tr)
+            off = offsum/ ( ( K - 1)* tr) if( K > 1) else np.zeros_like( tr)
+ 
+        df = 1.0/ ( seglen* self.dt)
+        valid = ( f > ( NW + 1.0)* df) & ( f < f[-1] - ( NW + 1.0)* df)
+        coh[:, ~valid] = np.nan
+        off[:, ~valid] = np.nan
+        self.SimsValid, self.SimsRho = valid, rho
+        self.SimsFaxis, self.SimsC = f, C
+        self.SimsPSD, self.SimsAmp = psd, np.sqrt( psd)
+        self.SimsCoh, self.SimsOff = coh, off
+        # Schwelle fuer Coh bei reinem Rauschen (99 %-Quantil, Monte Carlo einer
+        # komplexen Wishart-Matrix K x K mit nseg Intervallen; haengt von K, nseg ab)
+        rs = np.random.default_rng( 0)
+        Z = ( rs.standard_normal( ( 2000, nseg, K)) + 1j* rs.standard_normal( ( 2000, nseg, K)))
+        Wm = np.einsum( 'nsk,nsl->nkl', Z, np.conj( Z))
+        evn = np.linalg.eigvalsh( Wm)
+        self.SimsCohCrit = float( np.quantile( evn[:, -1]/ np.sum( evn, axis = 1), 0.99))
+        self.SimsInfo = { 'seglen': seglen, 'nseg': nseg, 'K': K, 'NW': NW,
+                          'ratios': ratios, 'dof': 2* K* nseg, 'coh_crit99': self.SimsCohCrit}
+ 
+        ###
+        # Bandmittelung (Sims): log-verteilte Baender, Parzen-gewichtet ueber die Bins
+        ###
+        fpos = f[1:]
+        if( len( fpos)):
+            lo, hi = np.log10( fpos[0]), np.log10( fpos[-1])
+            nb = max( int( np.floor( ( hi - lo)* bands_per_decade)), 1)
+            fc = 10.0**( lo + ( np.arange( nb) + 0.5)* ( hi - lo)/ nb)
+            half = 10.0**( 0.5/ bands_per_decade)
+            res = { k: np.full( ( ncomp, nb), np.nan) for k in ( 'psd', 'coh', 'off')}
+            nbins = np.zeros( nb, dtype = int)
+            for b, fcb in enumerate( fc):
+                m = np.flatnonzero( valid & ( f >= fcb/ half) & ( f <= fcb* half))
+                if( len( m) == 0):
+                    continue
+                nbins[b] = len( m)
+                if( len( m) > 2):
+                    xr = ( np.log10( f[m]) - np.log10( fcb))/ np.log10( half)   # -1 ... 1
+                    w = sg.windows.parzen( 201)[ np.clip( np.round( ( xr + 1.0)* 100).astype( int), 0, 200)]
+                    w = np.maximum( w, 1e-3)
+                else:
+                    w = np.ones( len( m))
+                w = w/ np.sum( w)
+                res['psd'][:, b] = np.sum( psd[:, m]* w, axis = 1)
+                res['coh'][:, b] = np.sum( coh[:, m]* w, axis = 1)
+                res['off'][:, b] = np.sum( off[:, m]* w, axis = 1)
+            ok = nbins > 0
+            self.SimsBand = { 'fc': fc[ok], 'flo': ( fc/ half)[ok], 'fhi': ( fc* half)[ok],
+                              'psd': res['psd'][:, ok], 'amp': np.sqrt( res['psd'][:, ok]),
+                              'coh': res['coh'][:, ok], 'off': res['off'][:, ok],
+                              'nbins': nbins[ok]}
+        if( self.debug):
+            print( 'SimsSlepian: seglen {}, {} Intervalle, K = {}, dof = {}'.format(
+                   seglen, nseg, K, 2* K* nseg))
+        # Ausgabe in der Orientierung der Eingabe: Frequenz entlang self.axis
+        # (axis = 1: ( ncomp, nf); axis = 0: ( nf, ncomp); 1D: ( nf,))
+        def orient( a):
+            if( x.ndim == 1):
+                return a[0]
+            return a if( tax == 1) else np.swapaxes( a, 0, 1)
+        self.SimsC = orient( self.SimsC)
+        self.SimsPSD, self.SimsAmp = orient( self.SimsPSD), orient( self.SimsAmp)
+        self.SimsCoh, self.SimsOff = orient( self.SimsCoh), orient( self.SimsOff)
+        if( x.ndim == 1):
+            self.SimsRho = float( self.SimsRho[0])
+        if( hasattr( self, 'SimsBand')):
+            for k in ( 'psd', 'amp', 'coh', 'off'):
+                self.SimsBand[k] = orient( self.SimsBand[k])
+        return self.SimsFaxis, self.SimsAmp, self.SimsCoh
+    
+    
+    
+    ##########################################################################
+    # Ergaenzung in __myFFTproc__ (eine Zeile, direkt nach der Berechnung von
+    # taper / self.WindowScale):
+    #
+    #     self.TimeWindow = None if( self.aug) else taper
+    #
+    # Damit weiss __myInvFFTProc__, ob (und welches) Zeitfenster rueckgaengig
+    # gemacht werden muss. self.taper eignet sich dafuer nicht: es wird bei
+    # aug = True am Ende von __myFFTproc__ auf die Originallaenge gekuerzt und hat
+    # dann eine andere Laenge als filtdata.
+    ##########################################################################
+
+    def __WinCorr__( self, td, tax, winfloor = 0.1):
+        """
+        Hann-Fenster aus einer ruecktransformierten Reihe herausrechnen
+        (nur ohne aug, self.TimeWindow gesetzt). Division durch w, wo
+        w >= winfloor, darunter w/ winfloor**2 (stetig, -> 0 am Rand).
+        Rueckgabe: korrigierte Reihe, Maske gueltiger Samples (None ohne Fenster).
+        FIX (Review 5): ausgelagert, damit auch SSAFilterSpec korrigiert.
+        """
+        win = getattr( self, 'TimeWindow', None)
+        if( win is None):
+            return td, None
+        w = np.asarray( win, dtype = float).ravel()
+        if( len( w) != td.shape[tax]):
+            raise ValueError( '__WinCorr__: Fensterlaenge {} passt nicht zu Reihe {}'.format( len( w), td.shape))
+        inv = np.where( w >= winfloor, 1.0/ np.maximum( w, winfloor), w/ winfloor**2)
+        if( td.ndim == 2):
+            inv = inv[:, np.newaxis] if( tax == 0) else inv[np.newaxis, :]
+        return td* inv, w >= winfloor
+
+    def __myInvFFTProc__( self, winfloor = 0.1):
+        """
+        Ruecktransformation von self.filtfdata (fftshift, Einheit A/sqrt( Hz),
+        skaliert mit self.AmplitudeScale) in den Zeitbereich -> self.filtdata.
+
+        - self.filtfdata bleibt unveraendert (A/sqrt( Hz)).
+        - self.filtdata hat die (augmentierte) Laenge von self.augt und ist
+          mittelwertfrei; __Ret2OldLen__ schneidet aus und addiert self.avg.
+        - Reelle Eingangsdaten -> reelle Zeitreihe.
+
+        winfloor ... nur ohne Augmentation mit Hann-Fenster: unterhalb dieses
+                     Fensterwerts wird nicht mehr durch das Fenster geteilt,
+                     sondern stetig auf 0 gefuehrt (siehe FRAGE unten).
+        """
+        F = np.asarray( self.filtfdata)
+        tax = self.axis if( F.ndim == 2) else 0
+        # FIX (Review): Betrag/Phase-Zerlegung war ueberfluessig (|X|/a* exp( i arg X)
+        # == X/a) und hat self.filtfdata mit dem unskalierten Spektrum
+        # ueberschrieben -> danach war filtfdata nicht mehr in A/sqrt( Hz).
+        td = fft.ifft( fft.ifftshift( F, axes = tax), axis = tax)/ self.AmplitudeScale
+
+        ######################################################################
+        # FRAGE (Review) - geloest: Fensterkorrektur
+        # - aug = True oder Slepian-Ansatz: kein Zeitfenster -> keine Korrektur.
+        # - aug = False mit Hann: Division durch w, aber nur wo w >= winfloor.
+        #   Darunter w/ winfloor**2: stetig bei w = winfloor (Wert 1/ winfloor) und
+        #   -> 0 am Rand, statt Fehler um bis zu 1/ winfloor zu verstaerken.
+        #   Diese Randbereiche sind grundsaetzlich nicht rekonstruierbar
+        #   (Fenster ~ 0) und werden in self.filtvalid als False markiert.
+        #   Empfehlung: fuer Filterung mit Ruecktransformation aug = True
+        #   verwenden, dann gibt es dieses Problem nicht.
+        ######################################################################
+        td, self.filtvalid = self.__WinCorr__( td, tax, winfloor)
+
+        ######################################################################
+        # FRAGE (Review) - geloest: reelle Ausgabe
+        # Reelle Eingangsdaten -> hermitesches Spektrum, solange der Filter
+        # H( -f) = conj( H( f)) erfuellt. Der Imaginaerteil ist dann nur
+        # numerisches Rauschen. Ist er gross, ist der Filter nicht symmetrisch
+        # (Warnung statt stillem Verwerfen).
+        ######################################################################
+        if( np.isrealobj( self.data)):
+            im = np.max( np.abs( td.imag)) if( td.size) else 0.0
+            re = np.max( np.abs( td.real)) if( td.size) else 0.0
+            if( re > 0 and im > 1e-6* re):
+                warnings.warn( '__myInvFFTProc__: Imaginaerteil {:.2e} (Realteil {:.2e}) - '
+                               'Filter nicht hermitesch? Es wird nur der Realteil verwendet.'.format( im, re))
+            td = td.real
+        self.filtdata = td
         return
     
     
-    def __expfilt__( self):
-        
-        #from scipy.signal.windows import dpss
-        
-        #fmin = 1.0/ np.max( np.shape( self.data))/ self.dt
-        """
-        self.ce ... central frequency of exponential window or central period
-            of exponential window depending on the frequency/ period axis used
-        self.de ... damping decrement value for formula taken from 
-            D = np.exp( de)
-            tauval = float( N)/2.0 * 8.69/ D
-            from:
-                https://en.wikipedia.org/wiki/Window_function
-                from Exponential or Poisson window
-                N...length of window
-                tau...damping decrement in dB
-                center...index of maxval of window
-                window = scipy.signal.exponential(
-                        N, center = self.ctrind, tau = tauval
-                        , sym = False)
-        """
-        self.__myFFTproc__()
-        if( self.debug):
-            #n = 0
-            for al, el in zip( self.augdata.T, self.data.T):
-                plt.plot( self.augt, al, 'r')
-                plt.plot( self.t, el - np.nanmean( el), 'g')
-            
-            plt.show()
-        """
-        
-        derive frequency axis cause field-augmentation has to be concerned
-        
-        """
-        self.len = np.shape( self.augt)[0]
-        self.fnyq = 1.0/ 2.0/ self.dt
-        if( self.debug):
-            print( 'self.len is: {}'.format( self.len))
-        self.fmin = 1.0/ float( self.len)/ self.dt
-        #self.AmplitudeScale = np.sqrt( self.fmin* self.dt**2.0)
-        self.__faxis__()
+    ##########################################################################
+    # Filter im Spektralbereich (Review 3)
+    #
+    # Gemeinsame Grundlage: das Filterfenster wird ueber die ECHTEN Frequenzen
+    # des fftshift-Spektrums aufgebaut (dieselbe Anordnung wie self.fdataFFT aus
+    # __myFFTproc__), nicht ueber Indexstuecke von posind/negind. Dadurch ist
+    # es automatisch symmetrisch, H( -f) = H( f) -> reelle Zeitreihe, und
+    # unabhaengig davon, wie __faxis__ die Achse (verschoben, Perioden) anlegt.
+    ##########################################################################
 
-        ########
-        # pos frequencies
-        ########
-        if( self.debug):
-            print( 'self.ce is :\t{}'.format( self.ce))
-        self.ctrind = np.argmin( np.abs( self.faxis - self.ce))
-        if( self.debug):
-            print( 'self.ctrind is:\t{}'.format( self.ctrind))
-        if( self.dim > 1):
-            N, M = np.shape( self.augdata)
-        else:
-            N = np.shape( self.augdata)
-        if( False):
-            w = np.hstack( ( np.zeros( ( self.ctrind - 1, ) ), 1.0, np.zeros( ( N - self.ctrind,))))
-        D = np.exp( self.de) # dezibel decay over half of window length
-        #w = sg.gaussian( upperind -lowerind, std = 3.0* np.nanstd( np.abs( np.nanmean( fData[:,lowerind:upperind:], axis = 0))))
-        #w = np.power( sg.parzen( upperind -lowerind), 4.0)
-        tauval = float( N)/2.0 * 8.69/ D # https://en.wikipedia.org/wiki/Window_function from Exponential or Poisson window
-        #w = sg.exponential( upperind -lowerind, center = np.argmax( np.abs( fData[:,lowerind:upperind:])), tau = tauval, sym = False) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        w = ( sg.exponential( N, center = self.ctrind, tau = tauval, sym = False)) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        ########
-        # neg frequencies
-        ########
-        self.ctrind = np.argmin( np.abs( self.faxis + self.ce))
-        if( self.debug):
-            print( 'self.ctrind is:\t{}'.format( self.ctrind))
-        #if( not debug):
-        w = w + ( sg.exponential( N, center = self.ctrind, tau = tauval, sym = False)) # exponential window function https://en.wikipedia.org/wiki/Window_function
+    def __fftfreq__( self, n = None):
+        """Frequenzen (Hz) des fftshift-Spektrums der Laenge n (Default self.len)."""
+        n = self.len if( n is None) else int( n)
+        return fft.fftshift( fft.fftfreq( n, self.dt))
+
+    
+
+    def __to_hz__( self, x):
+        """Grenze/Zentrum in Hz: bei Periodenachse x = Periode -> 1/ x."""
+        x = float( x)
+        if( getattr( self, 'PeriodAxis', False)):
+            return np.inf if( x == 0.0) else 1.0/ abs( x)
+        return abs( x)
+
+    
+
+    def __tau_bins__( self):
+        """
+        Abklingkonstante des Exponentialfensters in Bins, wie bisher:
+            tau = ( N/ 2)* 8.69/ D,  D = exp( self.de),  N = Anzahl positiver Bins
+        8.69 = 20/ ln( 10): ueber N/ 2 Bins faellt das Fenster um D dB.
+        """
+        D = np.exp( self.de)
+        npos = self.len// 2
+        return float( npos)/ 2.0* 8.69/ D
+
+    
+
+    def __apply_filter__( self, w):
+        """self.filtfdata = self.fdataFFT* w entlang der Frequenzachse."""
+        tax = self.axis if( np.ndim( self.fdataFFT) == 2) else 0
+        if( np.ndim( self.fdataFFT) == 2):
+            w = w[:, np.newaxis] if( tax == 0) else w[np.newaxis, :]
+        self.filtfdata = self.fdataFFT* w
+
+    
+
+    def __kind__( self, w):
         w = w/ np.nanmax( w)
         if( self.kind == 'block'):
-            w = np.ones( np.shape( w)) - w
-        elif( self.kind == 'pass'):
-            pass
-        else:
-            print( '\n\n\nWrong input for "kind"-option...stopping')
-            return
-        #sys.exit()
-        if( False):
-            w = w + np.hstack( ( np.zeros( ( self.ctrind - 1, ) ), 1.0, np.zeros( ( N - self.ctrind,))))
-        self.filter = w
+            return 1.0 - w
+        if( self.kind == 'pass'):
+            return w
+        raise self.MyException( 'Wrong input for "kind"-option: {} (allowed: "pass", "block")'.format( self.kind))
+    
+    
+    
+    def __expfilt__( self):
+        """
+        Exponentialfenster um +- ce (Hz bzw. Periode bei PeriodAxis):
+            w( f) = exp( -| f - ce|/ tau) + exp( -| f + ce|/ tau), normiert auf max 1
+        kind = 'pass' | 'block'. Ergebnis: self.filter, self.filtfdata, self.filtdata
+        (augmentierte Laenge; frqfilter -> __Ret2OldLen__ schneidet aus, addiert avg).
+        """
+        self.__myFFTproc__()
+        # FIX (Review 3): self.len/ fmin/ faxis nicht neu berechnen - __myFFTproc__
+        # hat das bereits getan; ein zweites __faxis__ ist ueberfluessig.
+        f = self.__fftfreq__()
+        df = 1.0/ ( self.len* self.dt)
+        ce = self.__to_hz__( self.ce)
+        tau = self.__tau_bins__()* df                        # in Hz
+        # FIX (Review 3): Zentren ueber Frequenzen statt argmin auf faxis; bei
+        # PeriodAxis wird ce jetzt korrekt als Periode in Hz umgerechnet.
+        w = np.exp( -np.abs( f - ce)/ tau) + np.exp( -np.abs( f + ce)/ tau)
+        self.ctrind = int( np.argmin( np.abs( f - ce)))
+        self.filter = self.__kind__( w)
+        self.__apply_filter__( self.filter)
         if( self.debug):
-            print( 'shape of self.filter is:\t{}'.format( np.shape( self.filter)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            plt.plot( self.faxis, np.abs( self.filter))
-            plt.grid(True)
+            plt.plot( f, self.filter)
+            plt.grid( True)
             plt.show()
-        #self.__myFFTproc__()
-        if( self.debug):
-            print( 'shape of self.filter is: {}'.format( np.shape( self.filter)))
-            print( 'shape of self.fdata is: {}'.format( np.shape( self.fdata)))
-        #scale = self.AmplitudeScale#np.sqrt( self.fmin* self.dt**2.0)
-        absfdata = np.abs( self.fdata)# will be done in __myInvFFTProc__ /self.AmplitudeScale#/ scale
-        angfdata = np.angle( self.fdata)
-        
-        if( self.dim > 1):
-            self.filtfdata = ( absfdata * np.atleast_2d( self.filter).T) * np.exp( 1j* angfdata)
-        else:
-            self.filtfdata = absfdata * self.filter * np.exp( 1j* angfdata)
-        
-        #self.fdataMag = fdata.T
-        if( self.debug):
-            print( 'shape of self.filtfdata is:\t{}'.format( np.shape( self.filtfdata)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            #plt.plot( self.faxis, np.abs( self.filtfdata))
-            plt.loglog( self.faxis[self.posind], np.abs( absfdata[self.posind,:]), 'g', alpha = 0.2)
-            plt.loglog( self.faxis[self.posind], np.abs( self.filtfdata[self.posind,:]), 'r', alpha = 0.2)
-            plt.loglog( self.faxis[self.posind], np.abs( self.filter[self.posind]), 'b', alpha = 0.1)
-            plt.grid(True)
-            plt.show()
-        #self.filtdata = np.real( fft.ifft( fft.ifftshift( self.filtfdata, axes = self.axis), axis = self.axis))#[self.orgStartInd:self.orgEndInd, :]
         self.__myInvFFTProc__()
-        #self.filtdata = np.real( fft.ifft( self.filtfdata))[self.orgStartInd:self.orgEndInd, :]
-        if( self.debug):
-            plt.plot( self.augt[self.orgStartInd:self.orgEndInd], self.data.T, 'g', alpha = 0.2)
-            plt.plot( self.augt[self.orgStartInd:self.orgEndInd], self.filtdata[self.orgStartInd:self.orgEndInd], 'r', alpha = 0.2)
-            plt.grid(True)
-            plt.show()
-            #sys.exit()
-        
-        
-        
-        return self.augt[self.orgStartInd:self.orgEndInd], self.filtdata
+        # FIX (Review 3): bisher Rueckgabe augt[org] (Originallaenge) zusammen mit
+        # filtdata (augmentierte Laenge, ohne Mittelwert) -> passte nicht zusammen.
+        # Ausschneiden und Mittelwert macht frqfilter() ueber __Ret2OldLen__.
+        return
     
     
     
     def __lbubfilt__( self):
-        
-        #from scipy.signal.windows import dpss
-        
-        #fmin = 1.0/ np.max( np.shape( self.data))/ self.dt
-        #self.debug = True
+        """
+        Band zwischen lb und ub (Hz bzw. Perioden bei PeriodAxis):
+            w = 1 in [ flo, fhi], ausserhalb exponentiell abfallend
+            (exp( -Abstand/ tau), tau wie bisher aus self.de)
+        kind = 'pass' -> Bandpass, 'block' -> Bandsperre.
+        """
         self.__myFFTproc__()
+        # FIX (Review 3): self.fmin wurde mit min( faxis[posind]) ueberschrieben
+        # (bei PeriodAxis eine Periode, siehe Review 1 FRAGE 2) -> entfernt.
+        f = np.abs( self.__fftfreq__())
+        df = 1.0/ ( self.len* self.dt)
+        flo, fhi = sorted( ( self.__to_hz__( self.lb), self.__to_hz__( self.ub)))
+        tau = self.__tau_bins__()* df
+        ######################################################################
+        # FIX (Review 3): das Fenster wurde aus Stuecken (lwslope, rect, upslope)
+        # ueber den Index von posind zusammengesetzt und fuer die negativen
+        # Frequenzen nur umgedreht. Im fftshift-Spektrum liegt aber f = 0 bei
+        # n/2: bei gerader Laenge gibt es n/2 negative und n/2 - 1 positive
+        # Frequenzen. Je nach __faxis__ fuehrte das entweder zur Exception
+        # (Laenge n - 1 != n) oder zu einem um 1 Bin versetzten Spiegelbild,
+        # H( -f) != H( f) -> nicht hermitesch, komplexe Zeitreihe.
+        # Jetzt: Fenster direkt als Funktion von |f|.
+        ######################################################################
+        dist = np.where( f < flo, flo - f, np.where( f > fhi, f - fhi, 0.0))
+        w = np.exp( -dist/ tau)
+        self.lbind = int( np.argmin( np.abs( self.__fftfreq__() - flo)))
+        self.ubind = int( np.argmin( np.abs( self.__fftfreq__() - fhi)))
+        self.filter = self.__kind__( w)
+        self.__apply_filter__( self.filter)
         if( self.debug):
-            #n = 0
-            for al, el in zip( self.augdata.T, self.data.T):
-                plt.plot( self.augt, al, 'r')
-                plt.plot( self.t, el - np.nanmean( el), 'g')
-            
+            plt.semilogx( self.__fftfreq__()[self.len// 2 + 1:], self.filter[self.len// 2 + 1:])
+            plt.grid( True)
             plt.show()
-        """
-        
-        derive frequency axis cause field-augmentation has to be concerned
-        
-        """
-        
-        #print( 'self.fmin before augment', self.fmin)
-        self.len = np.shape( self.augt)[self.axis]
-        #self.fnyq = 1.0/ 2.0/ self.dt # will be derived in self.__faxis__()
-        if( self.debug):
-            print( 'self.len is: {}'.format( self.len))
-        #self.fmin = 1.0/ float( self.len)/ self.dt
-        self.__faxis__()
-        self.fmin = np.min( self.faxis[self.posind]) # changed due to problems 
-        #with small arrays. fmin was wrong then, cause artificial shift to
-        #ensure equal samples at positive and negative spectrum
-        #print( 'self.fmin after augment', self.fmin)
-        #print( 'np.min( np.abs( self.faxis))', np.min( np.abs( self.faxis)))
-        #print( 'np.max( np.abs( self.faxis))', np.max( np.abs( self.faxis)))
-        #sys.exit()
-        #self.fmin = 1.0/ float( self.len)/ self.dt
-        if( self.debug):
-            print( 'self.PeriodAxis is :\t{}'.format( self.PeriodAxis))
-            print( 'self.lb is :\t{}'.format( self.lb))
-            print( 'self.ub is :\t{}'.format( self.ub))
-            print( 'self.faxis', self.faxis)
-            print( 'np.max( np.abs( self.faxis))', np.max( np.abs( self.faxis)))
-            #for f in self.faxis:
-            #    print( f)
-            #sys.exit()
-        
-        
-        
-        
-        if( self.debug):
-            sortind = np.argwhere( self.faxis > 0.0).flatten()
-            
-            print( 'shape of self.faxis[sortind] is:\t{}'.format( np.shape( self.faxis[sortind])))
-            plt.semilogx( np.arange( 0, len( sortind)), self.faxis[sortind], '+')
-            #plt.plot( self.faxis, w)
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-        """
-        # pos frequencies
-        """
-        if( not self.PeriodAxis):
-            self.lbind = np.argmin( np.abs( self.faxis[self.posind] - self.lb))
-            self.ubind = np.argmin( np.abs( self.faxis[self.posind] - self.ub))
-        else:
-            self.lbind = np.argmin( np.abs( self.faxis[self.posind] - self.lb))
-            self.ubind = np.argmin( np.abs( self.faxis[self.posind] - self.ub))            
-        if( self.debug):
-            print( 'self.lbind is:\t{}'.format( self.lbind))
-            print( 'self.ubind is:\t{}'.format( self.ubind))
-            print( 'self.lb is :\t{}'.format( self.lb))
-            print( 'self.ub is :\t{}'.format( self.ub))
-            sys.exit()
-        
-        if( False):
-            if( self.dim > 1):
-                N, M = np.shape( self.augdata)
-            else:
-                N = np.shape( self.augdata)
-        else:
-            if( self.dim > 1):
-                N, M = len( self.faxis[self.posind]), np.shape( self.augdata)[1]
-            else:
-                N = len( self.faxis[self.posind])
-        D = np.exp( self.de) # dezibel decay over half of window length
-        #w = sg.gaussian( upperind -lowerind, std = 3.0* np.nanstd( np.abs( np.nanmean( fData[:,lowerind:upperind:], axis = 0))))
-        #w = np.power( sg.parzen( upperind -lowerind), 4.0)
-        tauval = float( N)/2.0 * 8.69/ D # https://en.wikipedia.org/wiki/Window_function from Exponential or Poisson window
-        #w = sg.exponential( upperind -lowerind, center = np.argmax( np.abs( fData[:,lowerind:upperind:])), tau = tauval, sym = False) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        if( debug):
-            print( 'N', N)
-            if( self.dim > 1):
-                print( 'M', M)
-            print( 'self.ub', self.ub)
-            print( 'self.ubind', self.ubind)
-            print( 'self.lb', self.lb)
-            print( 'self.lbind', self.lbind)
-            #sys.exit()
-        rectlen = np.abs( self.ubind - self.lbind)
-        """
-        Upper Slope of exponential window
-        """
-        """
-        Derive the index of self.faxis from the sample closest to 0 Hz/ seconds
-        """
-        if( not self.PeriodAxis):
-            ZeroClosestInd = np.argmin( np.abs( self.faxis[self.posind] - self.fnyq))
-            if( self.debug):
-                print( 'self.fnyq', self.fnyq)
-                print( 'ZeroClosestInd', ZeroClosestInd)
-        else:
-            ZeroClosestInd = np.argmin( np.abs( self.faxis[self.posind] - self.fmin))
-            if( self.debug):
-                print( 'self.fmin', self.fmin)
-                print( 'ZeroClosestInd', ZeroClosestInd)
-
-        """
-        Define an array to determine which index is further away from ZeroClosestInd
-        """
-        windbnds = np.array( [ self.lbind, self.ubind]).flatten()
-        
-        """
-        Find the index which is further away from ZeroClosestInd
-        """
-        if( not self.PeriodAxis):
-            uprbndInd = np.argmin( np.abs( windbnds - ZeroClosestInd))
-        else:
-            uprbndInd = np.argmax( np.abs( windbnds - ZeroClosestInd))
-        if( self.debug):
-            print( 'uprbndInd', uprbndInd)
-        
-        """
-        Use this cloest index to derive an exp-window with its peak at this closest index to zero Hertz
-        """
-        if( self.debug):
-            print( 'N', N)
-        w = sg.exponential( N, center = windbnds[uprbndInd], tau = tauval, sym = False) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        
-        #wmaxind = np.argmax( np.abs( w))
-        #w = ( sg.exponential( N, center = self.ubind, tau = tauval, sym = False)) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        wmaxind = np.argmax( np.abs( w))
-        if( self.debug):
-            print( 'wmaxind upslope', wmaxind)
-        if( self.debug):
-            #
-            #plt.ion()
-            w = w/ w[wmaxind]
-            #sortind = np.argsort( self.faxis).flatten()
-            #sortind = np.argwhere( self.faxis > 0.0).flatten()
-            print( 'shape of w is:\t{}'.format( np.shape( w)))
-            print( 'self.faxis[self.posind] is:\t{}'.format( self.faxis[self.posind]))
-            print( 'shape of self.faxis[self.posind] is:\t{}'.format( np.shape( self.faxis[self.posind])))
-            plt.loglog( self.faxis[self.posind], w)
-            #plt.plot( self.faxis, w)
-            plt.grid(True)
-            plt.show()
-            #plt.pause(0.1)
-            #plt.clf()
-            #plt.ioff()
-            #sys.exit()
-            """
-            !!! self.faxis is starting for PeriodAxis== True  with SI=0.1s from -0.2 decreasing to -200000, jumping to +20000 and decreasing to 0.2 
-            
-            !!! take care during derivation of exponential window
-            """
-        
-        
-        """
-        take care if PeriodAxis is used
-        """
-        if( not self.PeriodAxis):
-            selind = np.arange( wmaxind, len( w))
-            #selind = np.arange( 0, wmaxind - rectlen)
-            
-            upslope = w[selind]
-            if( self.debug):
-                print( 'self.PeriodAxis; indices of w are {}'.format( selind))
-                print( 'np.shape( upslope) is:\t{}'.format( np.shape( upslope)))
-                sys.exit()
-        else:
-            #selind = np.arange( 0, wmaxind)
-            #selind = np.arange( wmaxind, len( w) - rectlen)
-            selind = np.arange( 0, wmaxind)#wmaxind, len( w) - rectlen)
-            upslope = w[selind] 
-            if( self.debug):
-                print( 'indices of upslope are {}'.format( selind))
-                print( 'np.shape( upslope) is:\t{}'.format( np.shape( upslope)))
-        if( self.debug):
-            #
-            #plt.ion()
-            
-            #sortind = np.argsort( self.faxis).flatten()
-            #sortind = np.argwhere( self.faxis > 0.0).flatten()
-            print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-            print( 'self.faxis[self.posind][selind] is:\t{}'.format( self.faxis[self.posind][selind]))
-            print( 'shape of self.faxis[self.posind][selind] is:\t{}'.format( np.shape( self.faxis[self.posind][selind])))
-            plt.loglog( self.faxis[self.posind][selind], upslope)
-            #plt.plot( self.faxis, w)
-            plt.grid(True)
-            plt.show()
-            #plt.pause(0.1)
-            #plt.clf()
-            #plt.ioff()
-            #sys.exit()
-        posselind = np.copy( selind)
-        if( self.debug):
-            #w = w/ w[wmaxind]
-            sortind = np.argsort( self.faxis[posselind]).flatten()
-            print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-            print( 'shape of self.faxis[selind] is:\t{}'.format( np.shape( self.faxis[posselind])))
-            plt.semilogx( self.faxis[self.posind][posselind], upslope, '+')
-            #plt.plot( self.faxis[wmaxind:][sortind], upslope)
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-
-        """
-        rectangular window part take care of self.PeriodAxis == True
-        """
-        if( self.debug):
-            print( 'self.ub', self.ub)
-            print( 'self.ubind', self.ubind)
-            print( 'self.lb', self.lb)
-            print( 'self.lbind', self.lbind)
-    
-        if( np.abs( self.ubind - self.lbind) > 0):
-            if( self.ubind >= self.lbind):
-                #rect = np.ones( ( self.ubind - self.lbind - 1, ))
-                rect = np.ones( ( self.ubind - self.lbind, ))
-            else:
-                #rect = np.ones( ( self.lbind - self.ubind - 1, ))
-                rect = np.ones( ( self.lbind - self.ubind, ))
-        else:
-            rect = np.ones( ( 0, ))
-        
-        
-        if( self.debug):
-            print( 'self.lbind', self.lbind)
-            print( 'self.ubind', self.ubind)
-            print( 'shape of rect is:\t{}'.format( np.shape( rect)))
-            
-            
-        """
-        Lower slope of exponential window
-        """
-        """
-        Derive the index of self.faxis from the sample closest to 0 Hz/ seconds
-        """
-        #ZeroClosestInd = np.argmin( np.abs( self.faxis - self.fmin))
-        """
-        Define an array to determine which index is closer to ZeroClosestInd
-        """
-        #windbnds = np.array( [ self.lbind, self.ubind]).flatten()
-        """
-        Find the index which is closer to ZeroClosestInd
-        """
-        #lwrbndInd = np.argmin( np.abs( windbnds - ZeroClosestInd))
-        if( not self.PeriodAxis):
-            lwrbndInd = np.argmax( np.abs( windbnds - ZeroClosestInd))
-        else:
-            lwrbndInd = np.argmin( np.abs( windbnds - ZeroClosestInd))
-        if( self.debug):
-            print( 'lwrbndInd', lwrbndInd)
-            
-        if( self.debug):
-            #w = w/ w[wmaxind]
-            #plt.loglog( self.faxis[self.posind], w, 'b', alpha = 0.6, label = 'lowerslope_window')
-            #sortind = np.argwhere( self.faxis[selind]).flatten()
-            
-            
-            plt.loglog( self.posind, self.faxis[self.posind], 'g', alpha = 0.4, label = 'whole axis')
-            plt.loglog( self.posind[windbnds[ lwrbndInd]], self.faxis[self.posind][windbnds[ lwrbndInd]], '+b', alpha = 0.2, label = 'windbnds[ lwrbndInd]')
-            plt.loglog( self.posind[windbnds[ uprbndInd]], self.faxis[self.posind][windbnds[ uprbndInd]], 'xr', alpha = 0.2, label = 'windbnds[ uprbndInd]')
-            #print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-            #print( 'self.faxis[self.posind][selind] is:\t{}'.format( self.faxis[self.posind][selind]))
-            #print( 'shape of self.faxis[self.posind][selind] is:\t{}'.format( np.shape( self.faxis[self.posind][selind])))
-            #plt.loglog( self.faxis[self.posind][selind], upslope)
-            #plt.plot( self.faxis, w)
-            #plt.grid(True)
-            #plt.show()
-            #plt.plot( self.faxis[wmaxind:][sortind], upslope)
-            plt.grid(True)
-            plt.legend( loc = 'best')
-            plt.show()
-        """
-        Use this cloest index to derive an exp-window with its peak at this closest index to zero Hertz
-        """
-        w = sg.exponential( N, center = windbnds[lwrbndInd], tau = tauval, sym = False) # exponential window function https://en.wikipedia.org/wiki/Window_function
-        
-        wmaxind = np.argmax( np.abs( w))
-        if( self.debug):
-            print( 'wmaxind lwslope', wmaxind)
-        if( self.debug):
-            print( 'self.ub', self.ub)
-            print( 'self.ubind', self.ubind)
-            print( 'self.lb', self.lb)
-            print( 'self.lbind', self.lbind)
-            print( 'windbnds[uprbndInd]', windbnds[uprbndInd])
-            print( 'windbnds[lwrbndInd]', windbnds[lwrbndInd])
-            if( self.debug):
-                #walt = ( sg.exponential( N, center = windbnds[uprbndInd], tau = tauval, sym = False)) # exponential window function https://en.wikipedia.org/wiki/Window_function
-                #waltmaxind = np.argmax( np.abs( walt))
-                w = w/ w[wmaxind]
-                #walt = walt/walt[waltmaxind]
-                #sortind = np.argwhere( self.faxis > 0.0).flatten()
-                print( 'shape of w is:\t{}'.format( np.shape( w)))
-                #print( 'shape of walt is:\t{}'.format( np.shape( walt)))
-                print( 'np.shape( self.faxis[self.posind]) is:\t{}'.format( np.shape( self.faxis[self.posind])))
-                plt.semilogx( self.faxis[self.posind], w, 'g')
-                #plt.semilogx( self.faxis[self.posind], walt, 'r')
-                #plt.plot( self.faxis[sortind], poswin[sortind])
-                plt.grid(True)
-                plt.show()
-                #sys.exit()
-
-        
-        """
-        take care if PeriodAxis is used
-        """
-        #if( not self.PeriodAxis):
-        #    lwslope = w[wmaxind:]
-        #else:
-        #    lwslope = w[0:wmaxind]
-        
-        
-        if( not self.PeriodAxis):
-            selind = np.arange( 0, wmaxind)
-            #selind = np.arange( wmaxind, len( w) - rectlen)
-            
-            lwslope = w[selind]
-            if( self.debug):
-                print( 'self.PeriodAxis; indices of w are {}'.format( selind))
-                print( 'np.shape( lwslope) is:\t{}'.format( np.shape( lwslope)))
-        else:
-            #selind = np.arange( wmaxind, len( w) - rectlen)
-            #selind = np.arange( 0, wmaxind - rectlen + 1)
-            selind = np.arange( wmaxind, len( w))
-            lwslope = w[selind]#[::-1]
-            if( self.debug):
-                print( 'indices of lwslope are {}'.format( selind))
-                print( 'np.shape( lwslope) is:\t{}'.format( np.shape( lwslope)))
-        negselind = np.copy( selind)
-        if( self.debug):
-            #w = w/ w[wmaxind]
-            #plt.loglog( self.faxis[self.posind], w, 'b', alpha = 0.6, label = 'lowerslope_window')
-            #sortind = np.argwhere( self.faxis[selind]).flatten()
-            
-            print( 'shape of lwslope is:\t{}'.format( np.shape( lwslope)))
-            print( 'shape of self.faxis[self.posind][negselind] is:\t{}'.format( np.shape( self.faxis[self.posind][negselind])))
-            print( 'self.faxis[self.posind][self.ubind] is:\t{}'.format( self.faxis[self.posind][self.ubind]))
-            print( 'shape of self.faxis[self.posind][self.lbind:] is:\t{}'.format( np.shape( self.faxis[self.posind][self.lbind:])))
-            
-            #sortind = posselind#np.argwhere( self.faxis[posselind]).flatten()
-
-            print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-            print( 'shape of self.faxis[self.posind][posselind] is:\t{}'.format( np.shape( self.faxis[self.posind][posselind])))
-            print( 'self.faxis[self.posind][self.lbind] is:\t{}'.format( self.faxis[self.posind][self.lbind]))
-            print( 'shape of self.faxis[self.posind][:self.lbind] is:\t{}'.format( np.shape( self.faxis[self.posind][:self.lbind])))
-            if( self.debug):
-                plt.loglog( self.faxis[self.posind][self.lbind:], lwslope, '+b', alpha = 0.4, label = 'lwslope')
-                if( not self.PeriodAxis):
-                    plt.loglog( self.faxis[self.posind][self.lbind:self.ubind], rect, '+g', alpha = 0.4, label = 'rect')
-                else:
-                    plt.loglog( self.faxis[self.posind][self.ubind:self.lbind], rect, '+g', alpha = 0.4, label = 'rect')
-                plt.loglog( self.faxis[self.posind][:self.ubind], upslope, 'xr', alpha = 0.2, label = 'upslope')
-                plt.grid(True)
-                plt.legend( loc = 'best')
-                plt.show()
-            #print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-            #print( 'self.faxis[self.posind][selind] is:\t{}'.format( self.faxis[self.posind][selind]))
-            #print( 'shape of self.faxis[self.posind][selind] is:\t{}'.format( np.shape( self.faxis[self.posind][selind])))
-            #plt.loglog( self.faxis[self.posind][selind], upslope)
-            #plt.plot( self.faxis, w)
-            #plt.grid(True)
-            #plt.show()
-            #plt.plot( self.faxis[wmaxind:][sortind], upslope)
-            #plt.grid(True)
-            #plt.legend( loc = 'best')
-            #plt.show()
-            
-            #sys.exit()
-        
-        if( self.debug):
-            print( 'shape of lwslope is:\t{}'.format( np.shape( lwslope)))
-            print( 'shape of upslope is:\t{}'.format( np.shape( upslope)))
-        
-        #poswin = np.hstack( ( lwslope, rect, upslope))
-        if( self.ubind != self.lbind):
-            if( not self.PeriodAxis):
-                poswin = np.hstack( ( lwslope, rect, upslope))
-            else:
-                poswin = np.hstack( ( upslope, rect, lwslope))
-
-        else: # taking care for cases when the self.ubind == self.lbind and therefore there is no rectangle part
-            if( not self.PeriodAxis):
-                poswin = np.hstack( ( lwslope[:-1:], upslope))
-            else:
-                poswin = np.hstack( ( upslope, lwslope[:-1:]))
-                if( self.debug):
-                    print( 'len( poswin)*2', len( poswin)*2 - 1)
-                    print( 'self.len', self.len)
-                if( len( poswin)*2 - 1 != self.len):
-                    while( len( np.hstack( ( upslope, lwslope[:-1:])))*2 - 1 != self.len):
-                        if( self.debug):
-                            for el, name in zip( [ len( lwslope), len( upslope), len( rect)], [ 'len( lwslope)', 'len( upslope)', 'len( rect)']):
-                                print( 'len {} is: {}'.format( name, el))
-                            print( 'len of self.len: {}, len( np.hstack( ( upslope, lwslope[:-1:])))*2 - 1: {} '.format( self.len, len( np.hstack( ( upslope, lwslope[:-1:])))*2 - 1))
-                            #sys.exit()
-                            if( len( lwslope) == 0):
-                                sys.exit()
-                        lwslope = lwslope[:-1:]
-                        poswin = np.hstack( ( upslope, lwslope))
-                if( self.debug):
-                    print( 'upslope', upslope)
-                    print( 'lwslope', lwslope)
-                    #print( 'lwslope[:-1:]', lwslope[:-1:])
-        if( self.debug):
-            print( 'shape of poswin is:\t{}'.format( np.shape( poswin)))
-            
-                
-        
-        #poswin = poswin[posind]
-        
-        
-        if( self.debug):
-            #sortind = np.argwhere( self.faxis > 0.0).flatten()
-            print( 'shape of poswin is:\t{}'.format( np.shape( poswin)))
-            print( 'shape of self.faxis[self.posind] is:\t{}'.format( np.shape( self.faxis[self.posind])))
-            plt.semilogx( self.faxis[self.posind], poswin)
-            #plt.plot( self.faxis[sortind], poswin[sortind])
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-        
-
-        
-        
-        
-        ######
-        # neg frequencies
-        ######
-        if( len( self.posind) == len( self.negind)):
-            negwin = poswin[::-1]
-        else:
-            negwin = poswin[::-1]
-            if( len( self.posind) + len( self.negind) != len( poswin) + len( negwin)):
-                negwin = np.hstack( ( negwin, negwin[-1]))
-        
-        if( ( len( poswin) + len( negwin) != np.max( np.shape( self.fdata))) | ( len( poswin) + len( negwin) != self.len)):
-            print( 'np.mod( self.len, 2) == 0', np.mod( self.len, 2) == 0)
-            print( 'len( poswin)', len( poswin), 'len( negwin)', len( negwin))
-            print( 'len( poswin) + len( negwin)', len( poswin) + len( negwin))
-            print( 'len( self.posind)', len( self.posind), 'len( self.negind)', len( self.negind))
-            print( 'len( self.posind) + len( self.negind)', len( self.posind) + len( self.negind))
-            print( 'np.shape( self.fdata)', np.shape( self.fdata))
-            print( 'self.len', self.len)
-            #if( np.mod( self.len, 2) == 0):
-            #    if( ( len( poswin) + len( negwin) != np.max( np.shape( self.fdata))) | ( len( poswin) + len( negwin) != self.len)):
-            #        sys.exit()
-            #else:
-            #    if( ( len( poswin) + len( negwin) != np.max( np.shape( self.fdata))) | ( len( poswin) + len( negwin) != self.len)):
-            sys.exit()
-            #negwin = np.hstack( ( negwin, negwin[-1]))
-        
-        if( self.debug):
-            w = w/ w[wmaxind]
-            sortind = np.argwhere( self.faxis < 0.0).flatten()
-            print( 'shape of poswin is:\t{}'.format( np.shape( poswin)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            plt.plot( self.faxis[sortind], negwin)
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-        
-        #w = poswin + negwin
-        if( self.debug):
-            print( 'self.len', self.len)
-        if( False):
-            if( np.mod( self.len, 2) == 0):
-                w = np.hstack( ( negwin, poswin))
-            else:
-                w = np.hstack( ( negwin, poswin[1::]))
-        w = np.hstack( ( negwin, poswin))
-        
-        if( self.debug):
-            print( 'len( w)', len( w))
-            print( 'np.shape( self.fdata)', np.shape( self.fdata))
-            if( len( w) != np.max( np.shape( self.fdata))):
-                sys.exit()
-        w = w/ np.nanmax( w)
-        if( self.kind == 'block'):
-            w = np.ones( np.shape( w)) - w
-        elif( self.kind == 'pass'):
-            pass
-        else:
-            print( '\n\n\nWrong input for "kind"-option...stopping')
-            return
-        #sys.exit()
-        #if( False):
-        #    w = w + np.hstack( ( np.zeros( ( self.ctrind - 1, ) ), 1.0, np.zeros( ( N - self.ctrind,))))
-        self.filter = w
-        
-        if( self.debug):
-            print( 'shape of self.filter is:\t{}'.format( np.shape( self.filter)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            sortind = np.argsort( self.faxis).flatten()
-            sortind = np.argwhere( self.faxis).flatten()
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            #plt.semilogx( self.faxis - np.min( self.faxis), np.abs( self.filter))
-            plt.plot( self.faxis[sortind], np.abs( self.filter)[sortind])
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-        
-        self.__myFFTproc__()
-        if( self.debug):
-            print( 'shape of self.filter is: {}'.format( np.shape( self.filter)))
-            print( 'shape of self.fdata is: {}'.format( np.shape( self.fdata)))
-        #scale = self.AmplitudeScale#np.sqrt( self.fmin* self.dt**2.0)
-        absfdata = np.abs( self.fdata)# will be done in __myInvFFTProc__ /self.AmplitudeScale
-        angfdata = np.angle( self.fdata)
-        if( self.debug):
-            print( 'shape of self.filter is: {}'.format( np.shape( self.filter)))
-            print( 'shape of self.fdata is: {}'.format( np.shape( self.fdata)))
-            print( 'shape of absfdata is: {}'.format( np.shape( absfdata)))
-            print( 'shape of angfdata is: {}'.format( np.shape( angfdata)))
-        if( self.dim > 1):
-            try:
-                self.filtfdata = ( absfdata * np.atleast_2d( self.filter).T) * np.exp( 1j* angfdata)
-            except:
-                self.filtfdata = ( absfdata * self.filter) * np.exp( 1j* angfdata)
-        else:
-            self.filtfdata = absfdata * self.filter * np.exp( 1j* angfdata)
-        
-        #self.fdataMag = fdata.T
-        if( self.debug):
-            print( 'shape of self.filtfdata is:\t{}'.format( np.shape( self.filtfdata)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            #plt.plot( self.faxis, np.abs( self.filtfdata))
-            filtmax = np.max( np.abs( absfdata[self.posind,:]))/ np.max( np.abs( self.filter[self.posind]))
-            plt.loglog( self.faxis[self.posind], np.abs( absfdata[self.posind,:]), 'g', alpha = 0.2)
-            plt.loglog( self.faxis[self.posind], np.abs( self.filtfdata[self.posind,:]), 'r', alpha = 0.2)
-            plt.loglog( self.faxis[self.posind], np.abs( self.filter[self.posind])* filtmax, 'b', alpha = 0.1)
-            plt.grid(True)
-            plt.show()
-        if( self.debug):
-            print( 'shape of self.filtfdata is:\t{}'.format( np.shape( self.filtfdata)))
-            print( 'shape of self.faxis is:\t{}'.format( np.shape( self.faxis)))
-            #plt.semilogx( self.faxis[self.posind], self.fdataAng[self.posind, :])
-            #plt.plot( self.faxis, np.abs( self.filtfdata))
-            filtmax = np.max( np.abs( absfdata[self.negind,:]))/ np.max( np.abs( self.filter[self.negind]))
-            plt.loglog( np.abs( self.faxis)[self.negind], np.abs( absfdata[self.negind,:]), 'g', alpha = 0.2)
-            plt.loglog( np.abs( self.faxis)[self.negind], np.abs( self.filtfdata[self.negind,:]), 'r', alpha = 0.2)
-            plt.loglog( np.abs( self.faxis)[self.negind], np.abs( self.filter[self.negind])* filtmax, 'b', alpha = 0.1)
-            plt.grid(True)
-            plt.show()
-        #self.filtdata = np.real( fft.ifft( fft.ifftshift( self.filtfdata, axes = self.axis), axis = self.axis))#[self.orgStartInd:self.orgEndInd, :]
         self.__myInvFFTProc__()
-        #self.filtdata = np.real( fft.ifft( self.filtfdata))[self.orgStartInd:self.orgEndInd, :]
-        if( self.debug):
-            filtmax = np.max( np.std( self.data.T))/ np.max( np.std( self.filtdata[self.orgStartInd:self.orgEndInd]))
-            try:
-                plt.plot( self.augt[self.orgStartInd:self.orgEndInd], self.data, 'g', alpha = 0.2)
-            except:
-                plt.plot( self.augt[self.orgStartInd:self.orgEndInd], self.data.T, 'g', alpha = 0.2)
-            plt.plot( self.augt[self.orgStartInd:self.orgEndInd], self.filtdata[self.orgStartInd:self.orgEndInd]* filtmax, 'r', alpha = 0.2)
-            plt.grid(True)
-            plt.show()
-            sys.exit()
-        return self.augt[self.orgStartInd:self.orgEndInd], self.filtdata
+        return
     
     
     
-    def GetNoiseLevel( self, **kwargs):
-        
-        self.perc = 0.05
-        try:
-            for item, value in kwargs.items():
-                if( item == 'data'):
-                    """
-                    
-                    input alternative data
-                    """
-                    if( self.debug):
-                        print( 'alternative value for data is:\n{}'.format( value))
-                        print( 'shape of alternative value for data is:\n{}'.format( np.shape( value)))
-                    self.fdataMag = value
-            for item, value in kwargs.items():
-                if( item == 'perc'):
-                    """
-                    
-                    input alternative percentage
-                    """
-                    if( self.debug):
-                        print( 'alternative value for data is:\n{}'.format( value))
-                        print( 'shape of alternative value for data is:\n{}'.format( np.shape( value)))
-                    self.perc = value
-        except:
-            self.__MySlepianApproachMag__()
-        d = self.fdataMag
-        if( self.debug):
-            print( 'self.fdataMag is:\n{}'.format( d))
-            #sys.exit()
-        if( d.ndim > 1):
-            nN, nM = np.shape( d)
-            N = np.nanmax( [nN, nM])
+    def GetNoiseLevel( self, data = None, perc = 0.05, stat = 'mean', dof = None):
+        """
+        Rauschpegel als Amplitudendichte (A/sqrt( Hz), gleiche Einheit wie das
+        Spektrum) aus dem obersten Anteil perc der POSITIVEN Frequenzen
+        (perc = 0.05 -> die 5 % hoechsten Frequenzen bis Nyquist).
+
+        data ... Spektrum (fftshift, entlang self.axis); Default self.fdataSlep
+                 (wird bei Bedarf mit __MySlepianApproachMag__ berechnet)
+        stat ... 'mean'  : sqrt( mittlere Leistung) - erwartungstreu
+                 'median': sqrt( Median der Leistung/ c) - robust gegen
+                           einzelne Peaks; c = Median/ Mittelwert einer
+                           chi^2-Verteilung mit dof Freiheitsgraden
+        dof  ... Freiheitsgrade je Bin: None -> 2* NumOfSlep fuer self.fdataSlep,
+                 2 fuer ein uebergebenes Einzel-FFT-Spektrum (ln 2 = 0.69)
+        """
+        self.perc = perc
+        if( dof is None):
+            dof = 2.0 if( data is not None) else 2.0* max( int( getattr( self, 'NumOfSlep', 1)), 1)
+        if( data is not None):
+            d = np.asarray( data)           # uebergebenes Spektrum, self.fdataSlep bleibt unveraendert
         else:
-            N = len( d)
-        ######
-        # idea
-        ######
-        lgperc = np.logspace(np.log10( 1.0/float( N)), 1.0, N)
-        lgperc = lgperc[::-1]
-        maxleng = np.argmin( np.abs( self.perc - lgperc))
-        if( True):#self.debug):
-            print( 'with self.perc: {} one gets maxleng: {}'.format( self.perc, maxleng))
-        ######
-        #maxleng = int( self.perc * float( N))
-        if( maxleng < 100):
-            raise self.MyException('data array to short with length {}'.format( maxleng))
-        r = []
-        #inc = 10
-        inc = int( float( maxleng)/ 100.0) # get the hundret best values
-        if( np.ndim( d) == 1):
-            check = np.abs( d[::-1])[:maxleng]
-            if( False):
-                plt.hist( check, alpha = 0.3)
-                plt.show()
-            for k in np.arange( 0, maxleng, inc):
-                sl = check[k: k + inc]
-                r.append( np.max( sl)) #taking only the biggest sample per slice
-        elif( np.ndim( d) == 2):
-            if( np.argmax( np.shape( d)) == 0):
-                check = ( np.abs( d[::-1, :])[:maxleng, :]).reshape( -1, 1) # working but not good for hourly plots
-            else:
-                check = ( np.abs( d[:, ::-1])[:, :maxleng]).reshape( -1, 1) # working but not good for hourly plots
-            for k in np.arange( 0, maxleng, inc):
-                sl = check[k: k + inc]
-                r.append( np.max( sl)) #taking only the biggest sample per slice
-        #self.noise = np.sqrt( np.pi)* np.sqrt( np.mean( np.power( r, 2.0)))
-        self.noise = np.sqrt( np.pi)* np.sqrt( np.median( np.power( r, 2.0)))
-        
-        if( False):
-            newnoise = np.sqrt( np.pi)* np.sqrt( mode( np.power( r, 2.0)))
-            print( 'self.noise is:\t{}'.format( self.noise), '\tnewnoise is:\t{}'.format( newnoise))
-            plt.loglog( np.logspace(np.log10( 1.0/float( N)), 1.0, N), d, alpha = 0.2)
-            ones = np.ones( ( N, ))
-            plt.loglog( np.logspace(np.log10( 1.0/float( N)), 1.0, N), ones* self.noise, 'g', alpha = 0.2)
-            plt.loglog( np.logspace(np.log10( 1.0/float( N)), 1.0, N), ones* newnoise, 'b', alpha = 0.2)
-            plt.show()
+            if( not isinstance( getattr( self, 'fdataSlep', None), np.ndarray)):
+                self.__MySlepianApproachMag__()
+            d = np.asarray( self.fdataSlep)
+        tax = self.axis if( d.ndim == 2) else 0
+        n = d.shape[tax]
+        f = self.__fftfreq__( n)
+        pos = np.flatnonzero( f > 0)
+        ######################################################################
+        # FRAGE (Review) - geloest: perc ist jetzt linear der Anteil der
+        # positiven Frequenzen. Bisher (logspace bis 10, Abbildung ueber argmin)
+        # wurden bei perc = 0.05 ~57 % ALLER Bins genommen, d.h. ueber f = 0
+        # hinaus auch negative Frequenzen und der Bereich um DC.
+        ######################################################################
+        nsel = max( int( round( perc* len( pos))), 1)
+        sel = pos[-nsel:]                                    # hoechste Frequenzen
+        P = np.abs( np.take( d, sel, axis = tax))**2.0
+        ######################################################################
+        # FIX (Review 3): bisher sqrt( pi)* sqrt( median( max( Block)**2)) mit
+        # Blockgroesse maxleng/ 100. Das Maximum eines Blocks waechst mit der
+        # Blockgroesse (~ ln( inc)) -> der Pegel hing von der Reihenlaenge ab
+        # und der Faktor sqrt( pi) hatte keine Begruendung.
+        ######################################################################
+        if( stat == 'median'):
+            from scipy.stats import chi2
+            c = chi2.median( dof)/ float( dof)
+            self.noise = float( np.sqrt( np.median( P)/ c))
+        else:
+            self.noise = float( np.sqrt( np.mean( P)))
         if( self.debug):
-            print( 'self.noise is:\n{}'.format( self.noise))
-            #sys.exit()
+            print( 'GetNoiseLevel: {} Bins ab {:.4g} Hz, noise = {:.4g}'.format( nsel, f[sel[0]], self.noise))
         return self.noise
     
     
     
+    def __IpolSpec__( self, xold, spec, axis, kind):
+        """
+        FIX (Review): Hilfsfunktion fuer __Ret2OldLen__.
+        Lineare Interpolation KOMPLEXER Spektralwerte zwischen benachbarten Bins
+        mit unterschiedlicher Phase verkleinert den Betrag kuenstlich (Test:
+        fdataMag mit aug = True, Peak 0.5 Hz: 2.31 auf dem augmentierten Raster
+        -> 0.80 nach komplexer Interpolation, 2.23 bei Interpolation des
+        Betrags). Daher: Betrag und Richtung (Phase) getrennt interpolieren.
+        """
+        xnew = self.fraxis    # FIX (Review 4): Frequenzen in Hz, nicht die (evtl. Perioden-)Achse faxis
+        mag = ipol.interp1d( xold, np.abs( spec), axis = axis, bounds_error=False, kind=kind, fill_value = 'extrapolate')(xnew)
+        if( np.iscomplexobj( spec)):
+            cpx = ipol.interp1d( xold, spec, axis = axis, bounds_error=False, kind=kind, fill_value = 'extrapolate')(xnew)
+            return mag* np.exp( 1j* np.angle( cpx))
+        else:
+            # reelle Werte (z.B. self.filter): Vorzeichen beibehalten
+            return ipol.interp1d( xold, spec, axis = axis, bounds_error=False, kind=kind, fill_value = 'extrapolate')(xnew)
+    
+    
+    
+    def __time_axis_of__( self, arr, n):
+        """
+        Zeitachse (bzw. Frequenzachse) eines Arrays ueber ihre Laenge n bestimmen.
+        Eindeutig ueber die Laenge; nur wenn beide Achsen n lang sind, gilt self.axis.
+        """
+        if( arr.ndim == 1):
+            return 0
+        cand = [ i for i, s in enumerate( arr.shape) if s == n]
+        if( len( cand) == 0):
+            raise ValueError( '__Ret2OldLen__: keine Achse der Laenge {} in Array mit Form {}'.format( n, arr.shape))
+        return self.axis if( len( cand) == 2) else cand[0]
+ 
     def __Ret2OldLen__( self):
-        
-        #scale = self.AmplitudeScale#np.sqrt( self.fmin* self.dt**2.0)
-        #print( '\nshape of self.faxis\t{}'.format( np.shape( self.faxis)))
-        #print( '\nshape of self.fdata\t{}'.format( np.shape( self.fdata)))
-        #print( '\nshape of self.fDataMag\t{}'.format( np.shape( self.fdataMag)))
-        #print( '\nshape of self.fdataAng\t{}'.format( np.shape( self.fdataAng)))
-        #print( 'shape of self.filter', np.shape( self.filter))
-        #sys.exit()
-        self.len = self.shape[self.axis]
+        # Schutz vor doppeltem Aufruf (Mittelwert wuerde sonst zweimal addiert,
+        # bzw. bereits gekuerzte Reihen ein zweites Mal geschnitten).
+        # self._Ret2OldDone wird in __myFFTproc__ auf False gesetzt.
+        if( getattr( self, '_Ret2OldDone', False)):
+            return
+ 
+        # FIX (Review): interp1d akzeptiert nur Interpolationsarten ('linear',
+        # 'cubic', ...). rplval ist eine DeSpike-Option.
+        if( isinstance( self.rplval, str) and self.rplval in self.RplIpolKinds):
+            ipolkind = self.rplval
+        else:
+            ipolkind = 'linear'
+ 
+        ######################################################################
+        # FRAGE (Review) - geloest:
+        # - Spektren: Standard wie bisher -> Interpolation (Betrag/Phase getrennt,
+        #   __IpolSpec__) auf die Originalachse. Die Skalierung bleibt korrekt,
+        #   weil AmplitudeScale eine DICHTE (A/sqrt( Hz)) liefert, die nicht von
+        #   der Frequenzaufloesung abhaengt (energiekorrigiert in __myFFTproc__).
+        #   Mit self.KeepAugSpec = True bleiben Spektren, faxis, posind und negind
+        #   unveraendert auf der feineren augmentierten Achse (keine Glaettung,
+        #   kein Scalloping).
+        # - Zeitreihen (filtd*): KEINE Interpolation mehr, sondern exakter
+        #   Ausschnitt [orgStartInd:orgEndInd] (augt[orgStartInd:orgEndInd] == t).
+        # - Mittelwert self.avg wird IMMER (mit und ohne aug) wieder addiert.
+        ######################################################################
+        keep_aug_spec = getattr( self, 'KeepAugSpec', False)
+        # Arrays, die bereits auf Originallaenge gebracht wurden (ueber Aufrufe hinweg)
+        done = self.__dict__.setdefault( '_Ret2OldArr', {})   # name -> bereits zurueckgefuehrtes Array
+ 
+        self.len = np.shape( self.data)[ self.axis if( np.ndim( self.data) == 2) else 0]
         if( self.debug):
             print( 'self.len is: {}'.format( self.len))
-        #self.t = np.arange( 0, float( self.len)* self.dt, self.dt)
-        self.t = np.arange( 0, float( self.len))* self.dt
+        # FIX (Review): Originalzeitachse inkl. Startzeit beibehalten (vorher
+        # arange( len)* dt -> Offset t[0] ging verloren, und die Interpolation von
+        # augt auf diese 0-basierte Achse lag bei t[0] != 0 daneben)
+        if( self.aug):
+            self.t = self.augt[self.orgStartInd:self.orgEndInd]
         if( self.debug):
             print( 'self.t is: {}'.format( self.t))
-        #print( 'self.t is: {}'.format( np.shape( self.t)))
-        #print( 'self.augt is: {}'.format( np.shape( self.augt)))
-        #print( 'self.faxis is: {}'.format( np.shape( self.faxis)))
-        #sys.exit()
         self.fnyq = 1.0/ 2.0/ self.dt
-        if( self.debug):
-            print( 'self.fnyq is: {}'.format( self.fnyq))
-        if( self.debug):
-            print( 'self.dt is: {}'.format( self.dt))
         self.fmin = 1.0/ float( self.len)/ self.dt
         if( self.debug):
+            print( 'self.fnyq is: {}'.format( self.fnyq))
+            print( 'self.dt is: {}'.format( self.dt))
             print( 'self.fmin is: {}'.format( self.fmin))
-        bakax = self.faxis
-        if( self.debug):
-            print( 'shape of bakax', np.shape( bakax))
-            print( 'shape of self.posind before length reduction', np.shape( self.posind))
-        self.len = self.baklen
-        self.__faxis__()
-        if( self.debug):
-            print( 'shape of self.faxis', np.shape( self.faxis))
-            print( 'shape of self.posind before length reduction', np.shape( self.posind))
-        if( False):
-            if( self.PeriodAxis):
-                #self.faxis = 1.0/ np.hstack( ( np.arange( -self.fnyq,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                #self.faxis = 1.0/ np.arange( -self.fnyq, self.fnyq + self.fmin, self.fmin)
-                bakax = self.faxis
-                self.faxis = 1.0/ np.arange( -self.fnyq, self.fnyq, self.fmin)
-            else:
-                #self.faxis = 1.0/ np.hstack( ( np.arange( -self.fnyq,-self.fmin, self.fmin), np.arange( self.fmin, self.fnyq, self.fmin)))
-                #self.faxis =  np.arange( -self.fnyq, self.fnyq + self.fmin, self.fmin)
-                bakax = self.faxis
-                self.faxis =  np.arange( -self.fnyq, self.fnyq, self.fmin)
-        if( self.aug == True):
-            if( self.axis == 0):
-                for el in self.__dict__.keys():
-                    #print( 'Checking length of {}'.format( el))
-                    #####or el.startswith( 'faxis')
-                    if( el.startswith( 'fdata') or el.startswith( 'filtf') or el.startswith( 'filte')):
-                        if( self.debug):
-                            print( 'el is', el)
-                        if( True):
-                            varname = 'self.' + el
-                            if( self.debug):
-                                print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                                print( 'to shape of {} taken from self.faxis'.format( np.shape( self.faxis)))
-                        if( self.__dict__[el].ndim > 1):
-                            if( np.argmax( np.shape( self.data)) != np.argmax( np.shape( self.__dict__[el]))):
-                                if( self.debug):
-                                    print( 'transposing {} with shape {} to shape {}'.format( el, np.shape( self.__dict__[el]), np.shape( self.__dict__[el].T)))
-                                self.__dict__[el] = self.__dict__[el].T
-                                if( self.debug):
-                                    print( 'transposed {} to shape {}'.format( el, np.shape( self.__dict__[el])))
-                            if( self.debug):
-                                print( 'bakax', 'self.__dict__[el]', 'self.axis', 'self.rplval')
-                                for bl, name in zip( [bakax, self.__dict__[el], self.axis, self.rplval], ['bakax', 'self.__dict__[el]', 'self.axis', 'self.rplval']):
-                                    print( 'shape of {} is {}\n\tvals: {}'.format( name, np.shape( bl), bl))
-                                #if( el.startswith( 'filtf')):
-                                #    print( 'el is', el)
-                                #    print( 'shape of {} is {}, vals: {}'.format( el, np.shape( self.__dict__[el]), self.__dict__[el]))
-                                #    plt.plot( bakax, self.__dict__[el], 'r', alpha = 0.3)
-                                #    plt.show()
-                            #self.__dict__[el] = ipol.interp1d( bakax, self.__dict__[el], axis = self.axis, bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.faxis)
-                            #print( 'el is', el)
-                            #print( 'shape of {} is {}, vals: {}'.format( el, np.shape( self.__dict__[el]), self.__dict__[el]))
-                            #print( 'shape of {} is {}, vals: {}'.format( 'bakax', np.shape( bakax), bakax))
-                            self.__dict__[el] = ipol.interp1d( bakax, self.__dict__[el].reshape( np.shape( self.__dict__[el])), axis = self.axis, bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.faxis)
-                        else:
-                            #self.__dict__[el] = self.__dict__[el]
-                            self.__dict__[el] = ipol.interp1d( bakax, self.__dict__[el], bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.faxis)
-                        #print( 'changed shape of {} to {}'.format( varname, np.shape( self.__dict__[el])))
-                    if( el.startswith( 'filtd')):
-                        #if( self.debug):
-                        if( True):
-                            varname = 'self.' + el
-                            if( self.debug):
-                                print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                        if( self.__dict__[el].ndim > 1):
-                            if( np.argmax( np.shape( self.data)) != np.argmax( np.shape( self.__dict__[el]))):
-                                self.__dict__[el] = self.__dict__[el].T
-                            if( self.debug):
-                                print( 'shape of {} is {}, vals: {}'.format( el, np.shape( self.__dict__[el]), self.__dict__[el]))
-                                print( 'shape of {} is {}, vals: {}'.format( 'self.augt', np.shape( self.augt), self.augt))
-                            self.__dict__[el] = ipol.interp1d( self.augt, self.__dict__[el].reshape( np.shape( self.__dict__[el])), axis = self.axis, bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.t.T)
-                        else:
-                            #self.__dict__[el] = self.__dict__[el]
-                            self.__dict__[el] = ipol.interp1d( self.augt, self.__dict__[el], bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.t.T)
-                        #print( 'changed shape of {} to {}'.format( varname, np.shape( self.__dict__[el])))
-            elif( self.axis == 1):
-                
-                for el in self.__dict__.keys():
-                    #print( 'Checking length of {}'.format( el))
-                    #####or el.startswith( 'faxis')
-                    if( el.startswith( 'fdata') or el.startswith( 'filtf') or el.startswith( 'filte')):
-                        if( self.debug):
-                            varname = 'self.' + el
-                            if( self.debug):
-                                print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                                print( 'np.shape( self.data)', np.shape( self.data))
-                        if( self.__dict__[el].ndim > 1):
-                            if( np.argmax( np.shape( self.data)) != np.argmax( np.shape( self.__dict__[el]))):
-                                self.__dict__[el] = self.__dict__[el].T
-                            self.__dict__[el] = ipol.interp1d( bakax, self.__dict__[el], axis = self.axis, bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.faxis)
-                        else:
-                            #self.__dict__[el] = self.__dict__[el]
-                            #print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                            self.__dict__[el] = ipol.interp1d( bakax, self.__dict__[el], bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.faxis)
-                        #print( 'changed shape of {} to {}'.format( varname, np.shape( self.__dict__[el])))
-                    if( el.startswith( 'filtd')):
-                        if( self.debug):
-                            varname = 'self.' + el
-                            if( self.debug):
-                                print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                        if( self.__dict__[el].ndim > 1):
-                            if( np.argmax( np.shape( self.data)) != np.argmax( np.shape( self.__dict__[el]))):
-                                self.__dict__[el] = self.__dict__[el].T
-                            self.__dict__[el] = ipol.interp1d( self.augt, self.__dict__[el], axis = self.axis, bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.t.T)
-                        else:
-                            #self.__dict__[el] = self.__dict__[el]
-                            #print( 'changing shape of {} from {}'.format( varname, np.shape( self.__dict__[el])))
-                            self.__dict__[el] = ipol.interp1d( self.augt, self.__dict__[el], bounds_error=False, kind=self.rplval, fill_value = 'extrapolate')(self.t.T)
-                        #print( 'changed shape of {} to {}'.format( varname, np.shape( self.__dict__[el])))
-        #print( '\nshape of self.faxis\t{}'.format( np.shape( self.faxis)))
-        #print( '\nshape of self.fdata\t{}'.format( np.shape( self.fdata)))
-        #print( '\nshape of self.fDataMag\t{}'.format( np.shape( self.fdataMag)))
-        #print( '\nshape of self.fdataAng\t{}'.format( np.shape( self.fdataAng)))
-        #sys.exit()
+ 
+        ###
+        # SPEKTREN (nur mit aug und ohne KeepAugSpec)
+        ###
+        if( self.aug and not keep_aug_spec):
+            bakax = self.fraxis                  # FIX (Review 4): echte Frequenzen (auch bei PeriodAxis)
+            self.len = self.baklen
+            self.__faxis__()
+            if( self.debug):
+                print( 'shape of bakax', np.shape( bakax))
+                print( 'shape of self.faxis', np.shape( self.faxis))
+            for el in list( self.__dict__.keys()):
+                if( el.startswith( 'fdata') or el.startswith( 'filtf') or el.startswith( 'filte')):
+                    arr = self.__dict__[el]
+                    if( not isinstance( arr, np.ndarray)):
+                        continue
+                    if( done.get( el) is arr or len( bakax) not in np.shape( arr)):
+                        # FIX (Review 4): bereits auf Originallaenge (z.B. self.fdataFFT
+                        # aus einem frueheren fdata()-Aufruf) -> nicht erneut interpolieren
+                        continue
+                    ax = self.__time_axis_of__( arr, len( bakax))
+                    if( self.debug):
+                        print( 'interpolating {} with shape {} along axis {}'.format( el, arr.shape, ax))
+                    self.__dict__[el] = self.__IpolSpec__( bakax, arr, ax, ipolkind) # Betrag/Phase getrennt
+                    done[el] = self.__dict__[el]
+ 
+        ###
+        # ZEITREIHEN: ausschneiden (aug) und Mittelwert wieder addieren (immer)
+        ###
+        n_aug = len( self.augt)
+        for el in list( self.__dict__.keys()):
+            if( el.startswith( 'filtd')):
+                arr = self.__dict__[el]
+                if( not isinstance( arr, np.ndarray)):
+                    continue
+                if( done.get( el) is arr):
+                    # FIX (Review 4): schon in einem frueheren Aufruf gekuerzt und
+                    # mit avg versehen (z.B. frqfilter() und danach fdata()) -> ueberspringen
+                    continue
+                ax = self.__time_axis_of__( arr, n_aug)
+                # in die Orientierung von self.data bringen (fuer Broadcasting von self.avg)
+                if( arr.ndim == 2 and ax != self.axis):
+                    arr = arr.T
+                    ax = self.axis
+                if( self.aug):
+                    arr = np.take( arr, np.arange( self.orgStartInd, self.orgEndInd), axis = ax)
+                self.__dict__[el] = arr + self.avg
+                done[el] = self.__dict__[el]
+                if( self.debug):
+                    print( '{}: shape {}, Mittelwert wieder addiert'.format( el, np.shape( self.__dict__[el])))
+ 
         if( self.debug):
             for el in self.__dict__.keys():
-                if( el.startswith( 'fdata') or el.startswith( 'filt')):
-                    if( self.axis == 0):
-                        plt.loglog( self.faxis, np.abs( self.__dict__[el]))
-                    elif( self.axis == 1):
-                        plt.loglog( self.faxis, np.abs( self.__dict__[el]).T)
+                if( el.startswith( 'fdata') or el.startswith( 'filtf') or el.startswith( 'filte')):
+                    arr = self.__dict__[el]
+                    ax = self.__time_axis_of__( arr, len( self.faxis))
+                    plt.loglog( self.faxis, np.abs( arr) if ax == 0 else np.abs( arr).T)
             plt.grid(True)
             plt.show()
-        if( self.debug):
-            print( 'faxis len ', np.shape( self.faxis))
-            print( 'faxis fdataMag shape ', np.shape( self.fdataMag))
-            #plt.loglog( self.faxis, np.abs( self.fdataMag).T)
-            #plt.grid(True)
-            #plt.show()
-            #sys.exit()
-        #sys.exit()
-        #self.__faxis__()
+ 
+        self._Ret2OldDone = True
         return
     
     
+    ##########################################################################
+    # FIX (Review 4): Namenskollision Methode/Attribut aufgeloest.
+    # Die Methoden heissen weiterhin fdata() und fdataMag(); die Spektren
+    # liegen jetzt in self.fdataFFT ( __myFFTproc__) bzw. self.fdataSlep
+    # ( __MySlepianApproachMag__). Beide beginnen mit 'fdata' und werden in
+    # __Ret2OldLen__ daher weiterhin auf die Originallaenge zurueckgefuehrt.
+    ##########################################################################
     def fdata( self):
         if( self.RemoveSubHarm):
-            #!!!! the returned spectrum looks good but if I try to get back the time-series I need to change something...maybe needs to be placed at __lbubfilt__ function
-            #!!!! github is up-todate to here
-            dummy = []
-            for el in self.data:
-                el, Maxind, Maxvecs, Maxvals, MaxVt, MaxApproxSerLen = self.PCARotate( el)
-                dummy.append( el)
-            dummy = np.array( dummy, dtype = float)
-            if( np.any( np.shape( dummy) != np.shape( self.data))):
-                dummy = dummy.T
-            self.data = dummy
-            del dummy
+            # FIX (Review 3): Oberwellen ueber SSAFilterSpec statt PCARotate
+            self.data = self.__RemoveHarmonics__()
         self.__myFFTproc__()
-
         self.__Ret2OldLen__()
-        return self.faxis, self.fdata
+        return self.faxis, self.fdataFFT
     
     
     
     def fdataMag( self):
         if( self.RemoveSubHarm):
-            #!!!! the returned spectrum looks good but if I try to get back the time-series I need to change something...maybe needs to be placed at __lbubfilt__ function
-            #!!!! github is up-todate to here
-            dummy = []
-            for el in self.data:
-                el, Maxind, Maxvecs, Maxvals, MaxVt, MaxApproxSerLen = self.PCARotate( el)
-                dummy.append( el)
-            dummy = np.array( dummy, dtype = float)
-            if( np.any( np.shape( dummy) != np.shape( self.data))):
-                dummy = dummy.T
-            self.data = dummy
-            del dummy
-        
+            self.data = self.__RemoveHarmonics__()
         self.__MySlepianApproachMag__()
-        
-        if( self.debug):
-            
-            RefSpectra = fft.fftshift( fft.fft( self.augdata, axis = self.axis), axes = self.axis)
-            for k, ( fd, cfd) in enumerate( zip( self.fdataMag, RefSpectra)):                
-                plt.loglog( self.faxis[self.posind], np.abs( fd[self.posind]), alpha = 0.3, label = 'fdataMag {}'.format( k))
-                plt.loglog( self.faxis[self.posind], np.abs( cfd[self.posind]), alpha = 0.3, label = 'RefSpectra {}'.format( k))
-                plt.legend( loc = 'best')
-                plt.grid( which = 'both')
-                plt.show()
         self.__Ret2OldLen__()
-        
-        if( self.debug):
-            
-            RefSpectra = fft.fftshift( fft.fft( self.data, axis = self.axis), axes = self.axis)
-            for k, ( fd, cfd) in enumerate( zip( self.fdataMag, RefSpectra)):                
-                plt.loglog( self.faxis[self.posind], np.abs( fd[self.posind]), alpha = 0.3, label = 'fdataMag {}'.format( k))
-                plt.loglog( self.faxis[self.posind], np.abs( cfd[self.posind]), alpha = 0.3, label = 'RefSpectra {}'.format( k))
-                plt.legend( loc = 'best')
-                plt.grid( which = 'both')
-                plt.show()
-        return self.faxis, self.fdataMag
+        return self.faxis, self.fdataSlep
     
     
     
-    def fdataAng( self):
-        self.__MySlepianApproachAng__()
-        self.__Ret2OldLen__()
-        return self.faxis, self.fdataAng
-    
-    
-    
+    # ###### FRAGE (Review) - ENDE ######
     def frqfilter( self):
         if( self.type == 'exp'):
             self.__expfilt__()
         elif( self.type == 'lbub'):
             self.__lbubfilt__()
+        else:
+            # FIX (Review): klare Fehlermeldung statt AttributeError (self.type/self.filter)
+            raise self.MyException( 'No filter defined: use lbub = ( lb, ub, de) or exp = ( ce, de) together with kind = "pass" | "block"')
         self.__Ret2OldLen__()
         return self.faxis, self.filtfdata, self.filter, self.filtdata
     
     
     
-    def AnaSig( self, **kwargs):
-        #avgaseries = np.atleast_2d( self.data.mean( axis = self.axis)).T
-        #print( 'shape of avgaseries is:\n{}'.format( np.shape( avgaseries)))
-        #dump = (self.data - avgaseries).T
-        #dump = self.data
-        #print( 'shape of dump is: \n{}'.format( np.shape( dump)))
-        avgdata = self.data.mean( axis = self.axis)[np.newaxis, :].T
-        self.data = self.data - avgdata
+    def AnaSig( self):
+        """
+        Analytisches Signal (Hilbert) der mittelwertfreien Reihe, mit
+        Augmentation gegen Randeffekte.
+        Rueckgabe: Huellkurve |z| und Phase arg( z) (Originallaenge).
+        self.Anadata = z + avg (Realteil = Originalreihe).
+        """
+        tax = self.axis if( np.ndim( self.data) == 2) else 0
+        avgdata = np.nanmean( self.data, axis = tax, keepdims = True)
+        # FRAGE (Review) - geloest: self.data bleibt unveraendert (lokale Kopie).
+        # Bisher wurde self.data dauerhaft mittelwertbereinigt -> spaetere Aufrufe
+        # (frqfilter, fdata) hatten avg = 0 und gaben die Reihe ohne Offset zurueck.
+        x = self.data - avgdata
         if( self.aug):
-            atseries, aaseries, orgstart, orgend = self.FIELDAUGMENT( self.t, self.data)
-            self.FIELDAUGMENT( self.t, self.data)
+            atseries, aaseries, orgstart, orgend = self.FIELDAUGMENT( self.t, x)
         else:
-            """ if there is no field augmentation applied"""
-            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = self.t, self.data, 0, self.shape[self.axis] - 1
-        #    #scale = float(np.max( np.shape( atseries)))/ float(np.max( np.shape( dump)))
-        #print( 'shape of aaseries is: \n{}'.format( np.shape( aaseries)))
-        print( 'Deriving analytical signals...')
-        #self.__faxis__()
-        #self.__myFFTproc__()
-        #plt.semilogx( self.faxis[self.posind], np.angle( self.fdata.T)[self.posind])
-        #plt.semilogx( -self.faxis[self.negind], np.angle( self.fdata.T)[self.negind])
-        #plt.show()
-        #self.filtfdata = self.fdata
-#        if( self.axis == 0):
-#            self.filtfdata[ np.argwhere( self.faxis < 0).flatten(),:] = self.fdata[ np.argwhere( self.faxis < 0).flatten(),:] + self.fdata[ np.argwhere( self.faxis < 0).flatten(),:]*1j # applying 90 degree phase shift to negative frequency part of signal
-#        elif( self.axis == 1):
-#            self.filtfdata[ :, np.argwhere( self.faxis < 0).flatten()] = self.fdata[ :, np.argwhere( self.faxis < 0).flatten()] + self.fdata[ :, np.argwhere( self.faxis < 0).flatten()]*1j # applying 90 degree phase shift to negative frequency part of signal
-        #if( self.axis == 0):
-        #self.filtfdata = ( self.fdata + 1j* np.sign( self.faxis)*self.fdata) # applying 90 degree phase shift to negative frequency part of signal
-        #self.filtfdata = self.fdata + 1j* np.sign( self.faxis)*self.fdata # applying 90 degree phase shift to negative frequency part of signal
-        #plt.semilogx( self.faxis[self.posind], np.angle( self.filtfdata.T)[self.posind])
-        #plt.semilogx( -self.faxis[self.negind], np.angle( self.filtfdata.T)[self.negind])
-        #plt.show()
-        #sys.exit()
-        #elif( self.axis == 1):
-        #    self.filtfdata[ :, np.argwhere( self.faxis < 0).flatten()] = self.fdata[ :, np.argwhere( self.faxis < 0).flatten()] + self.fdata[ :, np.argwhere( self.faxis < 0).flatten()]*1j # applying 90 degree phase shift to negative frequency part of signal
-        
-        #plt.plot( self.filtdata.T)
-        #plt.show()
-        #self.__myInvFFTProc__()
-        
-        if( True):
-            temp = sg.hilbert( self.augdata, axis = self.axis)#/scale#
-            print( '...done')
-            #print( 'shape of temp after hilbert transform and before cut orginal samples is :\n{}'.format( np.shape( temp)))
-        if( self.aug):
-            temp = temp[orgstart:orgend,:]#.T + avgaseries).T
-            #self.__Ret2OldLen__()
-        else:
-            #temp = ( temp.T + avgaseries).T
-            pass
-        #temp = temp + avgaseries
-        #print( 'shape of temp after hilbert transform and cut orginal samples is :\n{}'.format( np.shape( temp)))
-        #hilbert3 = lambda x: sg.hilbert( x, N = fft.next_fast_len( max( np.shape(x))), axis = np.argmax( np.shape(x)))[: max( np.shape(x))]
-        #temp = hilbert3( aseries)
-        try:
-            temp = temp + avgdata
-        except:
-            temp = temp + avgdata.T
-        if( np.shape( self.data) != np.shape( temp)):
-            temp = temp.T
-        self.Anadata = temp
-        #plt.plot( self.t, self.Anadata.T, 'r')
-        #plt.plot( self.t, ( self.data + avgdata).T, 'g', alpha = 0.2)
-        #plt.show()
-        #sys.exit()
-        return np.abs( temp), np.angle( temp)
+            self.augt, self.augdata, self.orgStartInd, self.orgEndInd = \
+                self.t, x, 0, np.shape( x)[tax]
+            aaseries, orgstart, orgend = x, 0, np.shape( x)[tax]
+        if( self.debug): print( 'Deriving analytical signals...')   # Review 5: nur mit debug
+        z = sg.hilbert( aaseries, axis = tax)
+        z = np.take( z, np.arange( orgstart, orgend), axis = tax)
+        if( self.debug): print( '...done')   # Review 5: nur mit debug
+        # FIX (Review 3): bisher |z + avg| und arg( z + avg). Mit Offset ist das
+        # NICHT die Huellkurve: bei 10 + 2 sin -> |10 + 2( sin - i cos)| schwankt
+        # zwischen 8 und 12 statt konstant 2, die Phase ebenso verfaelscht.
+        self.Anadata = z + avgdata
+        return np.abs( z), np.angle( z)
 
 
     def DSpike( self):
-        avgdata = self.data.mean( axis = self.axis)[np.newaxis, :].T
-        self.data = self.data - avgdata
-        self.DeSpikedData, self.newchgind = self.DeSpike()
-        
+        """
+        DeSpike der mittelwertfreien Reihe; Ergebnis mit Mittelwert, self.data
+        bleibt unveraendert.
+        """
+        tax = self.axis if( np.ndim( self.data) == 2) else 0
+        # FIX (Review 6): Mittelwert nur aus endlichen Samples (inf ergab avg = inf -> alles NaN)
+        avgdata = np.nanmean( np.where( np.isfinite( self.data), self.data, np.nan), axis = tax, keepdims = True)
+        bak = self.data
+        try:
+            self.data = bak - avgdata
+            despiked, self.newchgind = self.DeSpike()
+        finally:
+            self.data = bak                    # FIX (Review 3): kein dauerhafter Seiteneffekt
+        self.DeSpikedData = despiked + avgdata
         return self.DeSpikedData, self.newchgind
     
+    
+    
+    def __RemoveHarmonics__( self, **ssa_kwargs):
+        """
+        Zeitreihe (Originallaenge, mit Mittelwert) ohne Oberwellen:
+        __myFFTproc__ -> SSAFilterSpec( mode = 'fundamental') -> Ausschnitt + avg.
+        Ersetzt PCARotate in fdata()/ fdataMag(): PCARotate mit dem Default
+        threshold_db = -80 dB rekonstruiert die Reihe praktisch unveraendert
+        (Test: Abweichung 7e-15) -> RemoveSubHarm hatte keine Wirkung.
+        """
+        self.__myFFTproc__()
+        y = self.SSAFilterSpec( mode = 'fundamental', **ssa_kwargs)
+        tax = self.axis if( np.ndim( y) == 2) else 0
+        y = np.take( y, np.arange( self.orgStartInd, self.orgEndInd), axis = tax) + self.avg
+        del self.filtdataSSA, self.filtfdataSSA   # sonst schneidet __Ret2OldLen__ sie spaeter erneut
+        return y
+
     """
     THE NKEND
     """
+
+
+
