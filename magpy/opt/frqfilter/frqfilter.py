@@ -286,8 +286,38 @@ def field_augment( *args, axis = 1, dt = None, use_taper = True, debug = False,
 
 class FrqFilter:
     """
-    FrqFilter, V2.0
-    ===============
+    FrqFilter, V2.0.1
+    =================
+
+    AENDERUNGEN V2.0.1 gegenueber V2.0 (Review 2026-12-18)
+    --------------------------------------------------------
+    Multitaper nach Thomson (1982) [2], [3]
+    -- EstSpec, EstWeigh und ThomsonMultitaperAdj entfernt. Sie setzten
+       Thomsons Verfahren nicht um: EstWeigh erhielt ein einziges Spektrum
+       statt K Eigenspektren (keine Gewichte je Taper), EstSpec gewichtete
+       Frequenzbins statt Taper und wurde nie aufgerufen, ThomsonMultitaperAdj
+       iterierte Gewichte, die nicht verwendet wurden, brach ueber
+       var( ifft( Spektrum)) ab und waehlte eine praktisch zufaellige
+       Taperzahl (Test: 3 bis 11, auch ueber 2 NW - 1).
+    -- Neu: ThomsonAdaptive (adaptive Gewichte je Taper und Frequenz,
+       Thomson Gl. 5.3/5.4), __SlepEigen__, __SlepProdAdaptive__.
+       DynSlep = True nutzt jetzt diese Gewichtung mit einem Taperpool von
+       2 NW - 1; neues Ergebnis self.SlepKeff (effektive Taperzahl je
+       Frequenz, gleiche Form wie fdataSlep).
+       Test AR(4) mit 64.6 dB Dynamik, Fehler bei 0.4-0.5 Hz: feste 9 Taper
+       +8.3 dB, altes DynSlep +2.8 dB, adaptiv -0.1 dB. Weisses Rauschen:
+       Dichte auf 1 % korrekt, auch mit aug und axis 0/ 1.
+    -- GetNoiseLevel: bei DynSlep dof = 2* median( SlepKeff) statt
+       2* NumOfSlep.
+    Tapertest [3], [2], [16]
+    -- Neu: SlepTaperTest schaetzt VOR der Analyse die sinnvolle Taperzahl
+       (relMSE = Varianz 1/ K + Bias**2 aus spektralem Fenster und adaptivem
+       Pilotspektrum). K_sat: ab hier bringt jeder weitere Taper < min_gain;
+       K_rec: ab hier verschlechtern weitere Taper das Spektrum; dazu das
+       beste K je Frequenz.
+    -- fdataMag( W = 5): Halbbandbreite NW jetzt waehlbar, z.B.
+       W = ( K + 1)/ 2 passend zu K aus SlepTaperTest.
+
 
     Spektralanalyse und Frequenzfilterung aequidistant abgetasteter
     Zeitreihen (entwickelt fuer geomagnetische Daten, allgemein verwendbar).
@@ -353,7 +383,8 @@ class FrqFilter:
 
     VERSIONSGESCHICHTE (kurz)
     -------------------------
-    V1.8  Multitaper mit dynamischer Taperzahl [4]; PCARotate (in V2.0
+    V1.8  Multitaper mit dynamischer Taperzahl [4] (in V2.0.1 durch
+          ThomsonAdaptive ersetzt); PCARotate (in V2.0
           durch SSAFilterSpec ersetzt).
     V1.7  DeSpike fuer axis 0 und 1, Kandidaten aus Minima/ Maxima
           (in V2.0 durch Z-Score + Schwellwert ersetzt).
@@ -384,7 +415,7 @@ class FrqFilter:
                  de ~ 8-10 ist ein harter Filter.
     kind         'pass' | 'block' (zusammen mit lbub oder exp).
     NumOfSlep    Anzahl Slepian-Taper fuer fdataMag (Default 5).
-    DynSlep      True: Taperzahl adaptiv bestimmen [4].
+    DynSlep      True: adaptive Gewichtung nach Thomson [2], [3] (Review 7).
     RemoveSubHarm True: Oberwellen vor fdata()/ fdataMag() mit SSAFilterSpec
                  entfernen.
     despike      True: DeSpike vor der FFT. Dazu:
@@ -442,7 +473,7 @@ class FrqFilter:
             faxis, S = F.fdata()
             fpk = faxis[F.posind][ np.argmax( np.abs( S[0, F.posind]))]   # 0.5 Hz
 
-    fdataMag( )
+    fdataMag( W = 5)
         Multitaper-Spektrum (Slepian-Taper, NW = 5, NumOfSlep Taper,
         eigenwertgewichtet). Betrag mit geringerer Varianz als fdata();
         nicht invertierbar (zum Filtern siehe __SlepGainToFFT__).
@@ -595,12 +626,35 @@ class FrqFilter:
         Beispiel:
             n = F.crossings_nonzero_all( x[0] - x[0].mean())   # ~ 2* 0.5 Hz* 600 s
 
-    ThomsonMultitaperAdj( Spektrum)
-        Adaptive Bestimmung der Taperzahl (intern fuer DynSlep, nutzt EstSpec
-        und EstWeigh). Rueckgabe: nOpt, EstSpec. Quelle: [4], [2].
+    SlepTaperTest( Kmax = 20, NWpilot = 4.0, frange = None, quant = 0.5,
+                   min_gain = 0.1, plot = False)      (neu, Review 7)
+        Schaetzt VOR der Analyse, wie viele Slepian-Taper sinnvoll sind.
+        Fuer K = 1, 3, 5, ... ( NW = ( K + 1)/ 2) wird der relative Fehler
+        relMSE = 1/ K (Varianz) + Bias**2 (Verschmierung + Leakage, aus dem
+        spektralen Fenster der Taper und einem adaptiven Pilotspektrum)
+        abgeschaetzt. K_rec: Fehler-Optimum (mehr Taper verschlechtern);
+        K_sat: ab hier bringt jeder weitere Taper < min_gain Gewinn.
+        Rueckgabe min( K_rec, K_sat); Details in self.SlepTest.
+        Quelle: [3] Kap. 7, [2], [16].
+        Beispiel:
+            F = FrqFilter( data = x, axis = 1, dt = dt)
+            K = F.SlepTaperTest( Kmax = 21)
+            F.SlepTest['K_rec'], F.SlepTest['K_sat']
+            G = FrqFilter( data = x, axis = 1, dt = dt, NumOfSlep = K)
+            faxis, M = G.fdataMag( W = ( K + 1)/ 2)   # NW passend zu K = 2 NW - 1
+
+    ThomsonAdaptive( d, W = 5, K = None, tol = 1e-6, maxiter = 100)   (neu, Review 7)
+        Adaptives Multitaper-Spektrum nach Thomson (1982): Gewichte
+        b_k = S/ ( lam_k S + ( 1 - lam_k) sigma2), S = sum b_k^2 lam_k S_k/
+        sum b_k^2 lam_k, iterativ; Keff( f) = effektive Taperzahl (nu/ 2).
+        Unterdrueckt Leakage der hoeheren Taper bei grosser Dynamik.
+        Wird von fdataMag() mit DynSlep = True verwendet (Taperpool 2 NW - 1,
+        Ergebnis zusaetzlich self.SlepKeff). Ersetzt EstSpec, EstWeigh,
+        ThomsonMultitaperAdj. Rueckgabe: S, b, Keff, lam.
+        Quelle: [2] Gl. 5.1-5.4, [3] Gl. 368a-370a.
         Beispiel:
             F = FrqFilter( data = x, axis = 1, dt = dt, DynSlep = True)
-            faxis, M = F.fdataMag();  F.NumOfSlep
+            faxis, M = F.fdataMag();  F.SlepKeff     # ~ 9 im Rauschen
 
     FIELDAUGMENT( tseries, data)  /  field_augment( tseries, data, axis, dt)
         Field Augmentation: Spiegeln, Ausschnitt der Laenge 2**n >= 1.5 N,
@@ -686,6 +740,9 @@ class FrqFilter:
          (scipy.interpolate.interp1d, scipy.signal).
     [15] Marple, S. L. (1999): Computing the discrete-time "analytic" signal
          via FFT. IEEE Transactions on Signal Processing 47(9), 2600-2603.
+    [16] Riedel, K. S., Sidorenko, A. (1995): Minimum bias multiple taper
+         spectral estimation. IEEE Transactions on Signal Processing 43(1),
+         188-195.
     """
     class MyException(Exception):
         """
@@ -1263,6 +1320,18 @@ class FrqFilter:
             return rplval
         raise self.MyException( 'rplval = {} ungueltig'.format( rplval))
 
+    ##################
+    # DSpike dient also NUR dazu, DeSpike als eigene methode aufzurufen und die 
+    # gefilterte Zeitreihe inkl. Mittelwert zurückzubekommen?
+    # Im Wesentlichen ja. DSpike ist ein dünner Wrapper um DeSpike. Inzwischen 
+    # liefert aber auch DeSpike() die bereinigte Reihe mit Mittelwert zurück, 
+    # und beide lassen self.data unverändert. Praktisch bleiben nur zwei 
+    # Unterschiede:
+    # Mit einem numerischen rplval gilt der Wert bei DSpike relativ zum Mittelwert. 
+    # rplval = 0.0 setzt Spikes dort auf den Mittelwert, 
+    # bei DeSpike dagegen wirklich auf 0.
+    # Das Ergebnis landet in self.DeSpikedData statt in self.despdata.
+    ##################
     def DeSpike( self, **kwargs):
         #self.debug = True
         if( self.debug): print('\nCalling despiking data...')   # Review 5: nur mit debug
@@ -2788,540 +2857,209 @@ class FrqFilter:
     
     
     
-    def EstSpec( self, alphak, SingleTaperPeriodgram):
-        
-        if( self.debug):
-            print( 'starting EstSpec...')
-            
-            print( 'Input Variables are:...\nalphak: {}\nshape of SingleTaperPeriodgram: {}'.format( alphak, np.shape( SingleTaperPeriodgram)))
+    ##########################################################################
+    # Thomson (1982), adaptive Gewichtung der Eigenspektren
+    # Ersetzt EstSpec, EstWeigh und ThomsonMultitaperAdj (Review 7).
+    #
+    # Thomson, D. J. (1982): Spectrum estimation and harmonic analysis.
+    # Proc. IEEE 70(9), 1055-1096, DOI 10.1109/PROC.1982.12433,
+    # Gl. (5.1)-(5.4) bzw. Percival & Walden (1993), Gl. (368a), (369a), (370a).
+    ##########################################################################
+    def __SlepEigen__( self, d, W = 5, K = None):
         """
-        alphak ... are the weights being derived by EstWeigh, they are derived 
-        from the eigenvalues from dpss ( ratios)
+        Eigenspektren S_k( f) = |Y_k( f)|**2 einer 1D-Reihe d (Laenge self.len,
+        mittelwertfrei), Einheit A**2/Hz, Reihenfolge wie fft (nicht fftshift).
+        Rueckgabe: Sk ( K, L), lam ( K,) Konzentrationsverhaeltnisse.
         """
-        TaperedPeriodogramm = np.zeros( np.shape( SingleTaperPeriodgram), dtype = complex)
-        if( False):
-            alphakLen = len( alphak)
-            
-            alphak = np.hstack( ( np.zeros( ( len( SingleTaperPeriodgram) - alphakLen)), alphak[::-1]))
-        for k, el in enumerate( alphak):
-            TaperedPeriodogramm[k] = el* SingleTaperPeriodgram[k]
-        if( self.debug):
-            print( 'EstSpec...application of weights done...')
-        UnWeigh = TaperedPeriodogramm#np.sqrt( np.abs( TaperedPeriodogramm* self.AmplitudeScale)**2.0)* self.slepScale#np.nansum( np.abs( TaperedPeriodogramm))
-        #print( 'shape of UnWeigh: {}'.format( np.shape( UnWeigh)))
-        #sys.exit()
-        #Weigh = np.nansum( np.abs( alphak))
-        Weigh = np.sqrt( np.nansum( np.abs( alphak)**2.0))
-        EstSpec = UnWeigh/ Weigh
-        return EstSpec
-    
-    
-    def EstWeigh( self, EigVal, SingleTaperPeriodgram, MeanError, ApproxSerLen):
-        #self.debug = True
-        
-        #print( 'shape of EigVal: {}'.format( np.shape( EigVal)))
-        #print( 'shape of EigVal[1]: {}'.format( np.shape( EigVal[1])))
-        #EigVal = np.hstack( ( EigVal[0], EigVal[1]))
-        
-        if( self.debug):
-            print( 'starting EstWeigh...')
-            
-            print( 'Input Variables are:...\nEigval: {}\nshape of SingleTaperPeriodgram: {}\nMeanError: {}'.format( EigVal, np.shape( SingleTaperPeriodgram), MeanError))
-            #print( 'shape of EigVal: {}'.format( np.shape( EigVal)))
-            print( 'len EigVal: {}'.format( len( EigVal)))
-            print( 'ApproxSerLen: {}'.format( ApproxSerLen))
-        
-        TaperedVarSq = np.zeros( ( np.max( np.shape( SingleTaperPeriodgram)), ), dtype = complex)
-        TaperedVar = np.zeros( ( np.max( np.shape( SingleTaperPeriodgram)) , ), dtype = complex)
-        OneMinEigvalMeanErr = np.zeros( ( np.max( np.shape( SingleTaperPeriodgram)) , ), dtype = complex)
-        if( self.debug):
-            print( 'shape of TaperedVarSq: {}'.format( np.shape( TaperedVarSq)))
-            print( 'shape of TaperedVar: {}'.format( np.shape( TaperedVar)))
-            print( 'shape of SingleTaperPeriodgram: {}'.format( np.shape( SingleTaperPeriodgram)))
-        #FlatEigVal = EigVal
-        #print( 'SingleTaperPeriodgram: {}'.format( SingleTaperPeriodgram))
-        #cond = np.isfinite( SingleTaperPeriodgram.flatten())
-        for k, el in enumerate( EigVal):
-            if( self.debug):
-                print( 'EigVal[{}]: {}'.format( k, el))
-            
-            TaperedVarSq = TaperedVarSq + el* SingleTaperPeriodgram**2.0
-            #print( 'TaperedVarSq: {}'.format( k, TaperedVarSq))
-            TaperedVar = TaperedVar + el* SingleTaperPeriodgram
-            #print( 'TaperedVar: {}'.format( k, TaperedVar))
-            OneMinEigvalMeanErr = OneMinEigvalMeanErr + (1.0 - el)* MeanError
-        
-        TaperedVarSq = TaperedVarSq.reshape( np.shape( SingleTaperPeriodgram))
-        TaperedVar = TaperedVar.reshape( np.shape( SingleTaperPeriodgram))
-        
-        
-        if( self.debug):
-            print( 'shape of TaperedVarSq: {}'.format( np.shape( TaperedVarSq)))
-            print( 'shape of TaperedVar: {}'.format( np.shape( TaperedVar)))
-        """
-        extend EigVal with zeros in order to ensure the cutting according to
-        the length of ApproxSerLen
-        """
-        #print( 'length of FlatEigVal: {}, ApproxSerLen: {}'.format( len( FlatEigVal), ApproxSerLen))
-        #print( 'int( np.sqrt( ApproxSerLen))', int( np.sqrt( ApproxSerLen)))
-        #print( '( int( np.sqrt( ApproxSerLen)))**2.0', ( int( np.sqrt( ApproxSerLen)))**2.0)
-        #EigVal = np.hstack( ( EigVal, np.zeros( ( int( np.sqrt( ApproxSerLen)) - len( EigVal)))))
-        
-        #FlatEigVal = np.hstack( ( EigVal, np.zeros( ( ApproxSerLen) - len( EigVal) )) )
-        
-        #print( 'length of FlatEigVal: {}, ApproxSerLen: {}'.format( len( FlatEigVal), ApproxSerLen))
-        #FlatEigVal = np.diag( FlatEigVal).reshape( ApproxSerLen)[:len( SingleTaperPeriodgram)]
-        #if( self.debug):#self.debug):
-        #    print( 'shape of FlatEigVal: {}'.format( np.shape( FlatEigVal)))
-        
-        if( self.debug):
-            print( 'shape of OneMinEigvalMeanErr: {}'.format( np.shape( OneMinEigvalMeanErr)))
-        enumerator = TaperedVarSq
-        denominator = ( TaperedVar + OneMinEigvalMeanErr)**2.0
-        if( self.debug):
-            print( 'nansum of enumerator in EigWeigh: {}'.format( np.nansum( enumerator)))
-            print( 'nansum of denominator in EigWeigh: {}'.format( np.nansum( denominator)))
-        EstWeigh = np.abs( enumerator/ denominator)#* float( len( enumerator))
-        
-        
-        """
-        normalize weights in order to always minimize that sample with the highest weight
-        """
-        # FIX (Review): np.argwhere auf 2D liefert (Zeile, Spalte)-Paare; .flatten()
-        # mischt Zeilen- und Spaltenindizes -> falsche Elemente wurden 0 gesetzt.
-        #cond = np.isnan( EstWeigh)
-        #ind = np.argwhere( cond).flatten()
-        #EstWeigh[:, ind] = 0.0
-        EstWeigh[ ~np.isfinite( EstWeigh)] = 0.0
-        EstWeigh = EstWeigh#/ np.nansum( np.abs( EstWeigh))#np.max( np.abs( EstWeigh))
-        #EstWeigh = fft.ifft( fft.ifftshift( EstWeigh))
-        #EstWeigh = EstWeigh* 0.3
-        if( self.debug):
-            print( 'EstWeigh after normalization: {}'.format( EstWeigh))
-            #input()
-        #self.debug = False
-        return EstWeigh
-    
-    
-    
-    def ThomsonMultitaperAdj( self, SingleTaperPeriodgram):
-        """
-        
-        
-        
-        Recommendation due to Google Gemini:
-            https://share.google/aimode/yRAe46iEUNtSwHyxD
-            
-            
-            ###########
-            
-            
-            
-            
-            
-            
-            
-            import numpy as np
-            from scipy.signal.windows import dpss
-            
-            def thomson_adaptive_optimal_k(x, fs=1.0, nw=4.0, max_iter=100, tol=1e-4):
-                ###
-                Computes Thomson's Adaptive Multitaper PSD and dynamically determines
-                the optimal number of tapers (K) actively contributing at each frequency bin.
-                ###
-                N = len(x)
-                
-                # 1. Initialize a broad pool of tapers up to the Shannon limit
-                K_pool = int(2 * nw + 2)  # Include a couple extra to let the algorithm drop them
-                tapers, eigenvalues = dpss(N, NW=nw, Kmax=K_pool, return_ratios=True)
-                lambdas = eigenvalues[:, np.newaxis]  # Shape (K_pool, 1)
-                
-                # 2. Compute Eigencoefficients (FFT of tapered signals)
-                tapered_signals = tapers * x[np.newaxis, :]
-                frequencies = np.fft.rfftfreq(N, d=1/fs)
-                Jk = np.fft.rfft(tapered_signals, n=N, axis=1) / np.sqrt(fs)
-                Sk = np.abs(Jk) ** 2  # Shape (K_pool, len(frequencies))
-                
-                # 3. Variance and initial flat PSD guess
-                sig2 = np.var(x)
-                S_adaptive = np.mean(Sk, axis=0)
-                
-                # 4. Alternating Optimization Loop
-                for iteration in range(max_iter):
-                    S_old = S_adaptive.copy()
-                    
-                    # Calculate adaptive weights d_k(f)
-                    numerator = lambdas * S_adaptive
-                    denominator = numerator + (1.0 - lambdas) * sig2
-                    weights = numerator / denominator  # Shape: (K_pool, len(frequencies))
-                    
-                    # Update adaptive PSD using the calculated weights
-                    weights_sq = weights ** 2
-                    S_adaptive = np.sum(weights_sq * Sk, axis=0) / np.sum(weights_sq, axis=0)
-                    
-                    # Check convergence
-                    if np.max(np.abs(S_adaptive - S_old) / (S_old + 1e-12)) < tol:
-                        break
-                        
-                # 5. DYNAMIC K EXTRACTION: Calculate the effective number of tapers
-                # Using the "Equivalent Number of Tapers" equation derived from degrees of freedom:
-                # K_eff(f) = (\\sum d_k(f))^2 / \\sum (d_k(f)^2)   # FIX (Review): '\\s' war ungueltige Escape-Sequenz (SyntaxWarning)
-                # Alternatively, for strict Thomson windowing, sum the active weights directly:
-                K_optimal_per_freq = np.sum(weights_sq, axis=0)
-                
-                # Apply standard one-sided PSD scaling
-                S_adaptive[1:-1] *= 2.0
-                S_adaptive /= fs
-                        
-                return frequencies, S_adaptive, K_optimal_per_freq
-            
-            # --- Verification ---
-            if __name__ == "__main__":
-                # Signal with a strong clean tone at 15Hz and broadband noise
-                t = np.linspace(0, 5, 500)
-                signal = np.sin(2 * np.pi * 15 * t) + np.random.normal(0, 2.0, len(t))
-                
-                freqs, psd, optimal_k = thomson_adaptive_optimal_k(signal, fs=100.0, nw=4.0)
-                
-                print(f"At the 15Hz signal peak, optimal tapers used: {optimal_k[np.argmin(np.abs(freqs-15))]:.2f}")
-                print(f"At a noisy floor bin, optimal tapers used:     {optimal_k[np.argmin(np.abs(freqs-45))]:.2f}")
+        d = np.asarray( d).ravel()
+        L = len( d)
+        NW = float( W)
+        K = max( int( 2* NW) - 1, 1) if( K is None) else max( int( K), 1)
+        v, lam = self.__SlepTapers__( L, NW, K)              # mean( v**2) = 1
+        Y = fft.fft( v* d[np.newaxis, :], axis = 1)* self.AmplitudeScale
+        return np.abs( Y)**2, np.asarray( lam, dtype = float)
 
-            
-            
-            
-            
-            
-            !!! DO CHECK THAT
-            
-            
-            
-            
-            
-            
-            
-            ############
-        
+    def ThomsonAdaptive( self, d, W = 5, K = None, tol = 1e-6, maxiter = 100):
         """
-        
-        if( self.debug):
-            print( 'starting ThomsonMultitaperAdj...')
-            
-            print( 'Input Variables are:...\nshape of SingleTaperPeriodgram: {}'.format( np.shape( SingleTaperPeriodgram)))
-        #sc = 0.1
-        ######################################################################
-        # ###### FRAGE (Review) - ANFANG ######
-        # EstWChg wird mit Zufallszahlen initialisiert (nicht reproduzierbar, kein
-        # Seed). EstW wird in der Schleife zwar aktualisiert, aber nirgends mehr
-        # zur Berechnung von EstSp verwendet (der Aufruf von self.EstSpec ist
-        # auskommentiert) und am Ende nicht zurueckgegeben. Effektiv bestimmt nur
-        # die Schleife ueber actNumOfSlep das Ergebnis. Ist das so gewollt?
-        # Ausserdem: in ( ... ) * 0.5 + rand* 0.5 - 0.5 heben sich die
-        # Konstanten auf -> EstWChg = rand* 0.5.
-        ######################################################################
-        InitWeigh = np.ones( (len( SingleTaperPeriodgram), ), dtype = complex)
-        EstWChg = np.ones( (len( SingleTaperPeriodgram), ), dtype = float)*0.5 + ( np.random.sample( len( SingleTaperPeriodgram))*0.5) - 0.5#1e-2
-        # ###### FRAGE (Review) - ENDE ######
-        EstW = InitWeigh# - ( np.abs( np.random.sample( len( InitWeigh))* sc - 0.5)*0.2 + 1j* np.abs( np.random.sample( len( InitWeigh))* sc - 0.5)*0.2)
-        #print( 'EstW: {}'.format( EstW))
-        #EstSp = self.EstSpec( EstW, SingleTaperPeriodgram)
-        
-        actNumOfSlep = 2
-        EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
-        
-        if( self.debug):
-            """
-            Just for debugging 
-            """
-            
-            print( 'self.augdata: {}'.format( self.augdata))
-            print( ' fft.ifft( fft.ifftshift( SingleTaperPeriodgram)): {}'.format( fft.ifft( fft.ifftshift( SingleTaperPeriodgram))))
-            El = fft.ifftshift( SingleTaperPeriodgram)
-            print( 'El: {}'.format( El))
-            El = fft.ifft( El).real#/ sg.windows.hann( len( SingleTaperPeriodgram), sym = False)
-            print( 'np.shape( El)', np.shape( El))
-            print( 'np.shape( self.augdata)', np.shape( self.augdata))
-            
-            
-            El = np.stack( ( El,) * np.min( np.shape( self.augdata)), axis=0)
-            El = El.reshape( np.shape( self.augdata))
-            print( 'np.shape( El)', np.shape( El))
-            #print( 'El: {}'.format( El))
-            #sys.exit()
-            
-            #sys.exit()
-            for k, ( el, rl) in enumerate( zip( El, self.augdata)):
-                print( 'el: {}'.format( el))
-                print( 'np.isnan( el): {}'.format( np.isnan( el)))
-                print( 'rl: {}'.format( rl))
-                print( 'np.isnan( rl): {}'.format( np.isnan( rl)))
-                #print( 'np.shape( el)', np.shape( el))
-                plt.plot( el/ np.std( el), alpha = 0.3, label = 'SingleTaperPeriodgram timeseries {} normalized'.format( k))
-                plt.plot( rl/ np.std( rl), alpha = 0.3, label = 'self.augdata {} normalized'.format( k))
-                plt.legend( loc = 'best')
-                plt.grid( which = 'both')
-                plt.show()
-            sys.exit()     
-            """
-            end
-            """
-        N, M = np.shape( np.atleast_2d( SingleTaperPeriodgram))
-        
-        if( self.axis == 0):
-            M = 1
-        elif( self.axis == 1):
-            N = 1
-        
-        if( self.debug):
-            print( 'Length for dpss: {}'.format( [N, M][self.axis]))
-            print( 'N, M', N, M)
-        W = 5        
-        BW = 2.* self.fmin* W 
-        twoNW = float( self.len* self.dt* BW) # from scipy doc(https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.windows.dpss.html): Standardized half bandwidth corresponding to 2*NW = BW/f0 = BW*N*dt where dt is taken as 1
-        if( self.debug):#self.debug):
-            print( 'twoNW', twoNW)
-        # ###### FRAGE (Review): identischer Aufruf wie wenige Zeilen oberhalb (gleiches
-        # actNumOfSlep, gleiche Daten) -> doppelte Rechenzeit. Kann der erste entfallen?
-        EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
-        EstSp = EstSp.flatten() # FIX (Review): 1D erzwingen (siehe unten)
-        #_, ratios = dpss( [N, M][self.axis], twoNW, actNumOfSlep, norm = 'approximate', return_ratios = True)
-        normedRatios = ratios/ np.max( ratios)
-        lgRatios = np.log10( normedRatios)
-        
-        """
-        keeping only those eigenvalues which at least contribute 10 percent
-        """
-        cond = lgRatios >= -1.0
-        ratios = ratios[ np.argwhere( cond).flatten()]
-        oldratios = ratios[:-1]
-        if( self.debug):
-            print( 'ratios: {}'.format( ratios))
-        if( self.debug):
-            plt.close()
-            plt.plot( self.faxis[self.posind], np.abs( SingleTaperPeriodgram)[self.posind], alpha = 0.2, label = 'np.abs( SingleTaperPeriodgram)[self.posind]')
-            plt.plot( self.faxis[self.posind], np.abs( EstSp.flatten())[self.posind], alpha = 0.2, label = 'np.abs( EstSp)[self.posind]')
-            plt.legend( loc = 'best')
-            plt.show()
-        #sys.exit()
-        #ind = np.argwhere( EstSp).flatten()
-        if( self.debug):
-            print( 'EstSpec returned EstSp with shape: {}'.format( np.shape( EstSp)))
-        
-        
-        MnErr = np.abs( np.var( fft.ifft( fft.ifftshift( EstSp))))# - fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) ))
-        if( True):#self.debug):
-            if( self.debug): print( 'Derived initial MnErr to: {}'.format( MnErr))   # Review 5: nur mit debug
-        OldErr = 3.0* MnErr# + 10.0**(19.0)
-        ErrorZero = OldErr
-        OldOldErr = OldErr + 1.0
-        
-        k = 0
-        SgnWeigh = np.sign( InitWeigh)
-        OnePercCond = MnErr > ErrorZero* 1e-2
-        
-        
-        
-        """
-        initialize poly
-        """
-        poly = np.array( [-1.0, 0.0], dtype = float)
-        bakpoly = poly
-        #poly = np.polyfit( np.arange( 0, 3), np.array( [0.0, 1.0, 2.0]), deg = 1)
-        #print( 'poly: {}'.format( poly))
-        #input()
-        """
-        check if percentage of errorchange drops below level ....ErrPercChg??
-        """
-        ErrPercChg = np.abs( MnErr - OldErr)/ OldErr *1.1
-        OldErrPercChg = ErrPercChg + 1e-9
-        
-        
-        #( ErrPercChg < OldErrPercChg) & 
-        #while( ( OldErr > MnErr) & OnePercCond & ( ErrPercChg > 1e-9) & ( poly[1] < 0) & ( len( oldratios) < len( ratios)) | ( k < 3)):
-        #
-        while( ( OnePercCond & ( np.abs(OldErrPercChg - ErrPercChg) > 1e-3) & ( len( oldratios) < len( ratios)) & ( MnErr < OldOldErr)) | ( k < 3)): #  & ( np.sign( poly[0]) == np.sign( bakpoly[0]))
-            if( self.debug):
-                print( 'Iteration {}...'.format( k))
-            bakEstSpec = np.copy( EstSp)
-            bakEstW = np.copy( EstW)
-            bakpoly = np.copy( poly)
-            OldErrPercChg = ErrPercChg
-            oldratios = ratios
-            ErrPercChg = np.abs( MnErr - OldErr)/ OldErr
-            if( self.debug):
-                print( 'OldErrPercChg: {} - ErrPercChg: {}'.format( OldErrPercChg, ErrPercChg))
-            k = k + 1
-            actNumOfSlep = k + 1
-            if( k >=2 ):
-                errorArr = np.array( [ OldOldErr, OldErr, MnErr], dtype = float)
-                #poly = np.polyfit( np.arange( 0, 3), errorArr, deg = 2)
-                poly = np.polyfit( np.arange( 0, 3), errorArr, deg = 1)
-                if( self.debug):
-                    print( 'poly: {}'.format( poly))
-                #input()
-                
-            # FIX (Review)-Hinweis: 'else: OldErr > MnErr' war eine wirkungslose Anweisung
-            # (Vergleich ohne Zuweisung), baklenofInd wird nirgends verwendet.
-            if( OldErr > MnErr):
-                baklenofInd = len( ratios) + 1
-            #else:
-            #    OldErr > MnErr
-            OldOldErr = OldErr
-            OldErr = MnErr
-            
-            if( np.all( EstWChg == (0.0 +1j* 0.0))):
-                EstW = EstW
-            else:
-                #EstW = EstW + 2.0* ( SgnWeigh* EstWChg)/ 3.0
-                WChg = SgnWeigh* EstWChg/ 3.0#* np.sign( poly[0])
-                if( self.debug):
-                    print( 'SgnWeigh* EstWChg: {}'.format( WChg))
-                EstW = EstW + WChg
-                #EstW = EstWChg
-            
-            #print( 'shape of SingleTaperPeriodgram', np.shape( SingleTaperPeriodgram))
-            #print( 'shape of EstSp', np.shape( EstSp))
-            #EstSp = self.EstSpec( EstW, SingleTaperPeriodgram)
-            #EstSp = self.EstSpec( EstW, EstSp.flatten())
-            #EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( EstSp.flatten())) )
-            EstSp, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
-            EstSp = EstSp.flatten() # FIX (Review): 1D erzwingen, sonst bei axis == 0 (L,1) -> Broadcasting zu (L,L) in SgnWeigh/EstWeigh
-            
-            #SgnWeigh = np.sign( np.abs( SingleTaperPeriodgram) - np.abs( EstSp))* np.sign( poly[0])
-            SgnWeigh = np.sign( bakpoly[0])* np.sign( poly[0])* np.sign( np.abs( SingleTaperPeriodgram) - np.abs( EstSp))#np.ones( ( len( SingleTaperPeriodgram), ), dtype = float)
-            #SgnWeigh = -np.sign( OldErr - MnErr)* SgnWeigh
-            
-            #SgnWeigh = -np.sign( np.abs( bakEstSpec) - np.abs( EstSp))
-            MnErr = np.abs( np.var( fft.ifft( fft.ifftshift( EstSp))))# - fft.ifft( fft.ifftshift( bakEstSpec)) ))
-            if( self.debug):
-                print( 'Derived new MnErr to: {}'.format( MnErr))
-            
-            #bakactlen = len( SingleTaperPeriodgram)
-            
-            if( self.debug):
-                plt.close()
-                plt.loglog( self.faxis[self.posind], np.abs( SingleTaperPeriodgram)[self.posind], alpha = 0.2, label = 'np.abs( SingleTaperPeriodgram)[self.posind]')
-                plt.loglog( self.faxis[self.posind], np.abs( EstSp.flatten())[self.posind], alpha = 0.2, label = 'np.abs( EstSp)[self.posind] [{}]'.format( k))
+        Adaptives Multitaper-Spektrum nach Thomson (1982) fuer eine 1D-Reihe d.
 
-                #plt.loglog( self.faxis[self.posind], np.abs( SingleTaperPeriodgram - EstSp.flatten())[self.posind], alpha = 0.2, label = 'np.abs( SingleTaperPeriodgram)[self.posind] - np.abs( EstSp)[self.posind] [{}]'.format( k))
-                
-                
-                plt.legend( loc = 'best')
-                plt.show()
-            
-            
-            
-            
-            """
-            end
-            
-            
-            reduce to original length of frequency-series
-            """
-            
-            #EstSp = EstSp[0, 0:bakactlen]
-            
-            
-            #tapered, ratios = self.__SlepProd__( actNumOfSlep, fft.ifft( fft.ifftshift( EstSp)) )
-            #_, ratios = dpss( [N, M][self.axis], twoNW, actNumOfSlep, norm = 'approximate', return_ratios = True)
-            #print( 'ratios: {}'.format( ratios))
-            normedRatios = ratios/ np.max( ratios)
-            lgRatios = np.log10( normedRatios)
-            
-            """
-            keeping only those eigenvalues which at least contribute 10 percent
-            """
-            cond = lgRatios >= -1.0
-            ratios = ratios[ np.argwhere( cond).flatten()]
-            if( self.debug):
-                print( 'len of ratios: {}'.format( len(ratios)))
-            #print( 'ratios: {}'.format( ratios.astype( float)))
-            #tapered = tapered.flatten()
-            #PCAFrqSeries = PCAFrqSeries[0, 0:bakactlen]
-            if( self.debug):
-                print( 'EspSp: {}'.format( EstSp))
-                print( 'ratios: {}'.format( ratios))
-                #print( 'shape of tapered: {}'.format( np.shape( tapered)))
-            
-            #print( 'shape of tapered: {}'.format( np.shape( tapered)))
-            #print( 'shape of EstSp: {}'.format( np.shape( EstSp)))
-            #sys.exit()
-            #EstWChg = self.EstWeigh( ratios, tapered, MnErr, len( SingleTaperPeriodgram)).flatten()#[:len( SingleTaperPeriodgram)]
-            EstWChg = self.EstWeigh( ratios, np.atleast_2d( EstSp), MnErr, len( SingleTaperPeriodgram)).flatten()#[:len( SingleTaperPeriodgram)]
-            if( self.debug):
-                print( 'EstWChg: {}'.format( EstWChg))
-            #EstWChg = 2.0* EstWChg/ 3.0
-            
-            if( self.debug):
-                print( 'OldErr > MnErr', OldErr > MnErr)
-                print( 'OldErr', OldErr)
-                print( 'MnErr', MnErr)
-                print( '\n\nOnePercCond', OnePercCond)
-                print( '( np.abs(OldErrPercChg - ErrPercChg) > 1e-3', np.abs(OldErrPercChg - ErrPercChg) > 1e-3)
-                print( 'np.sign( poly[0]) == np.sign( bakpoly[0])', np.sign( poly[0]) == np.sign( bakpoly[0]))
-                #print( 'len( oldratios) < len( ratios)', len( oldratios) < len( ratios))
-                print( 'k < 3', k < 3)
-            #input()
-        """
-        revert to old ... and therefore best found solution
-        """
-        EstW = bakEstW
-        EstSp = bakEstSpec
-        ind = oldratios
-        
-        
-        
-        if( self.debug):
-            print( 'shape of EstWChg: {}'.format( np.shape( EstWChg)))
-            print( 'shape of SingleTaperPeriodgram: {}'.format( np.shape( SingleTaperPeriodgram)))
-        
-        
-        NumOfEigVals = len( ind)
-        if( self.debug): print( 'final amount of slepians derived: {}'.format( NumOfEigVals))   # Review 5: nur mit debug
-        #EstimateSpec = SingleTaperPeriodgram
-        
-        EstimateSpec = EstSp#EstimateSpec[ 0,:]
-        tapered, _ = self.__SlepProd__( NumOfEigVals, fft.ifft( fft.ifftshift( SingleTaperPeriodgram)) )
-        #tapered, _ = self.__SlepProd__( NumOfEigVals, fft.ifft( fft.ifftshift( EstimateSpec)) )
-        """
-        Average two samples to remove ringing behaviour in spectra
-        """
-        EstimateSpec = tapered
-        ######################################################################
-        # ###### FRAGE (Review) - ANFANG ######
-        # Mittelung von Bin k und k+1 verschiebt das Spektrum um einen HALBEN
-        # Frequenzbin nach unten (Peak bei f erscheint zwischen f und f + df,
-        # wird aber f zugeordnet), und komplexe Werte benachbarter Bins mit
-        # unterschiedlicher Phase loeschen sich teilweise aus. Symmetrisch und
-        # ohne Verschiebung waere z.B. [0.25, 0.5, 0.25]:
-        #     x = EstimateSpec.flatten()
-        #     out = 0.25* np.hstack( ( x[0], x[:-1])) + 0.5* x + 0.25* np.hstack( ( x[1:], x[-1]))
-        # Gewuenscht?
-        ######################################################################
-        out = EstimateSpec.flatten() + np.hstack( ( EstimateSpec.flatten()[1:], EstimateSpec.flatten()[-1]))#tapered.flatten()
-        out = out/2.0
-        # ###### FRAGE (Review) - ENDE ######
-        """
-        end
-        """
-        if( self.debug):
-            plt.close()
-            plt.loglog( self.faxis[self.posind], np.abs( SingleTaperPeriodgram)[self.posind], alpha = 0.2, label = 'np.abs( SingleTaperPeriodgram)[self.posind]')
-            plt.loglog( self.faxis[self.posind], np.abs( out)[self.posind], alpha = 0.2, label = 'out[self.posind] [{}]'.format( NumOfEigVals))
-            #plt.loglog( self.faxis[self.posind], np.abs( tapered.flatten())[self.posind], alpha = 0.2, label = 'tapered[self.posind] [{}]'.format( NumOfEigVals))
+        Gewichte je Taper k und Frequenz f (Percival & Walden 368a):
+            b_k( f) = S( f)/ ( lam_k S( f) + ( 1 - lam_k) sigma2)
+        Spektrum (369a), iterativ bis zur Konvergenz:
+            S( f)   = sum_k b_k**2 lam_k S_k( f)/ sum_k b_k**2 lam_k
+        Start: S = ( S_0 + S_1)/ 2. sigma2 = Prozessvarianz als Dichte
+        (Mittel von S ueber alle Bins, Parseval: weiss -> sigma**2* dt).
+        Freiheitsgrade (370a) und effektive Taperzahl:
+            nu( f) = 2 ( sum b_k**2 lam_k)**2/ sum b_k**4 lam_k**2,  Keff = nu/ 2
+        Wo das Spektrum hoch ist, Keff ~ K; wo es weit unter dem Leakage-
+        Niveau benachbarter starker Bereiche liegt, werden die hoeheren
+        (schlechter konzentrierten) Taper heruntergewichtet.
 
-            #plt.loglog( self.faxis[self.posind], np.abs( SingleTaperPeriodgram - EstSp.flatten())[self.posind], alpha = 0.2, label = 'np.abs( SingleTaperPeriodgram)[self.posind] - np.abs( EstSp)[self.posind] [{}]'.format( k))
-            
-            plt.grid( which = 'both')
-            plt.legend( loc = 'best')
-            plt.show()
-        #!!! there is a different spectra at the end of that call, when compared to the original spectra ... check if the same spectra a plotted
+        Rueckgabe: S ( L,) A**2/Hz (fft-Reihenfolge), b ( K, L), Keff ( L,), lam ( K,)
         """
-        end ThomsonMultitaperAdj
+        Sk, lam = self.__SlepEigen__( d, W = W, K = K)
+        lamc = lam[:, np.newaxis]
+        S = 0.5* ( Sk[0] + Sk[1]) if( len( Sk) > 1) else Sk[0].copy()
+        sigma2 = float( np.mean( np.mean( Sk, axis = 0)))
+        for it in range( int( maxiter)):
+            b = S[np.newaxis, :]/ ( lamc* S[np.newaxis, :] + ( 1.0 - lamc)* sigma2)
+            w = b**2* lamc
+            Snew = np.sum( w* Sk, axis = 0)/ np.sum( w, axis = 0)
+            done = np.max( np.abs( Snew - S)/ np.maximum( S, np.finfo( float).tiny)) < tol
+            S = Snew
+            if( done):
+                break
+        b = S[np.newaxis, :]/ ( lamc* S[np.newaxis, :] + ( 1.0 - lamc)* sigma2)
+        w = b**2* lamc
+        Keff = np.sum( w, axis = 0)**2/ np.sum( w**2, axis = 0)
+        self.ThomsonIter = it + 1
+        return S, b, Keff, lam
+
+    def __SlepProdAdaptive__( self, RefSpec, W = 5, K = None):
         """
-        return NumOfEigVals, out
-    
-    
-    
+        Wie __SlepProd__, aber mit adaptiver Gewichtung: Amplitudendichte
+        sqrt( S) (A/sqrt( Hz)) mit der Phase der ungefensterten FFT, fftshift.
+        Rueckgabe: Spektrum in der Form von RefSpec, Keff (fftshift), lam
+        """
+        d = np.asarray( RefSpec).ravel()
+        S, b, Keff, lam = self.ThomsonAdaptive( d, W = W, K = K)
+        phase = np.exp( 1j* np.angle( fft.fft( d)))
+        spec = fft.fftshift( np.sqrt( S)* phase)
+        if( np.ndim( RefSpec) == 2):
+            spec = spec.reshape( np.shape( RefSpec))
+        return spec, fft.fftshift( Keff), lam
+
+
+    ##########################################################################
+    # Tapertest: wie viele Slepian-Taper sind fuer eine gegebene Reihe sinnvoll?
+    # Bias ueber das spektrale Fenster der Taper ( Percival & Walden 1993,
+    # Kap. 7), Pilot-Spektrum adaptiv nach Thomson ( 1982); Abwaegung
+    # Varianz/ Bias wie Riedel & Sidorenko ( 1995).
+    ##########################################################################
+    def SlepTaperTest( self, Kmax = 20, NWpilot = 4.0, frange = None, quant = 0.5,
+                       min_gain = 0.1, plot = False):
+        """
+        Schaetzt VOR der Multitaper-Analyse, wie viele Slepian-Taper K fuer die
+        Reihe(n) in self.data sinnvoll sind. Geprueft werden ungerade K = 1, 3, 5, ...
+        mit NW = ( K + 1)/ 2, also K = 2 NW - 1 (alle K Taper gut konzentriert, Bandbreite +- ( K + 1)/ 2 Bins).
+
+        Relativer mittlerer quadratischer Fehler je Frequenz:
+            relMSE( K, f) = 1/ K  +  ( E[ S_K]( f)/ S( f) - 1)**2
+                            Varianz    Bias (Verschmierung + Leakage)
+        E[ S_K] = S gefaltet mit dem spektralen Fenster der K Taper
+        ( sum_k lam_k |V_k( f)|**2). S wird durch ein adaptives Thomson-
+        Pilotspektrum ( NW = NWpilot) geschaetzt, das selbst kaum Leakage hat.
+        Mehr Taper senken die Varianz, verschmieren aber Peaks/ Knicke und
+        holen bei grosser Dynamik Leistung aus starken Bereichen in schwache.
+
+        Kmax    ... groesstes gepruefte K
+        NWpilot ... Zeit-Bandbreite des Pilotspektrums
+        frange  ... ( fmin, fmax) in Hz, nur dieser Bereich zaehlt (Default f > 0)
+        quant   ... Quantil von K_opt( f) fuer die Empfehlung (0.5 = Median;
+                    kleiner -> vorsichtiger, Peaks bleiben schaerfer)
+        min_gain ... Mindest-Mehrwert eines weiteren Tapers: relative Abnahme
+                    des relMSE ( 0.1 = 10 %). Darunter bringt ein Taper keinen
+                    nennenswerten Gewinn mehr ( Saettigung).
+        plot    ... relMSE( K) und K_opt( f) darstellen
+
+        Zwei Grenzen:
+            K_rec ... Fehler-Optimum: mehr Taper machen das Spektrum SCHLECHTER
+                      (Bias waechst schneller, als die Varianz sinkt)
+            K_sat ... Saettigung: ab hier senkt jeder weitere Taper den Fehler
+                      um weniger als min_gain
+        Rueckgabe: min( K_rec, K_sat) (int, Maximum ueber die Komponenten).
+        self.SlepTest (dict):
+            'K'        ( nK,)            gepruefte Taperzahlen 1, 3, 5, ... Kmax
+            'relmse'   ( ncomp, nK)      Median ueber f von relMSE( K, f)
+            'relvar', 'relbias2'         die beiden Anteile (Median ueber f)
+            'K_med'    ( ncomp,)         K mit kleinstem Median-relMSE
+            'Kopt_f'   ( ncomp, nf)      bestes K je Frequenz, 'f' ( nf,) Frequenzen
+            'K_rec'    ( ncomp,)         Empfehlung je Komponente (Quantil quant
+                                         von Kopt_f)
+            'K_sat'    ( ncomp,)         Saettigung (siehe oben)
+            'K_use'    ( ncomp,)         min( K_rec, K_sat)
+            'too_big'  ( ncomp, nK)      Anteil der Frequenzen, fuer die K schon
+                                         zu gross ist ( K > Kopt( f))
+        """
+        x = np.asarray( self.data, dtype = float)
+        tax = self.axis if( x.ndim == 2) else 0
+        rows = np.atleast_2d( x) if( x.ndim == 1) else ( x if tax == 1 else x.T)
+        if( np.any( ~np.isfinite( rows))):
+            raise self.MyException( 'SlepTaperTest: Daten enthalten NaN/inf (vorher DeSpike)')
+        rows = rows - np.mean( rows, axis = 1, keepdims = True)
+        ncomp, N = rows.shape
+        f = np.fft.fftfreq( N, self.dt)
+        sel = f > 0
+        if( frange is not None):
+            sel &= ( f >= float( frange[0])) & ( f <= float( frange[1]))
+        Ks = np.arange( 1, int( Kmax) + 1, 2)      # ungerade K: NW = ( K + 1)/ 2 ganzzahlig, K = 2 NW - 1
+        tiny = np.finfo( float).tiny
+
+        # spektrale Fenster der Taper je K (Summe 1), als FFT fuer die Faltung
+        WinF = []
+        for K in Ks:
+            v, lam = self.__SlepTapers__( N, ( K + 1)/ 2.0, int( K))
+            Wk = np.sum( lam[:, np.newaxis]* np.abs( np.fft.fft( v, axis = 1))**2, axis = 0)
+            WinF.append( np.fft.fft( Wk/ np.sum( Wk)))
+
+        # Pilot: adaptives Thomson-Spektrum
+        Kp = max( int( 2* NWpilot) - 1, 1)
+        vp, lp = self.__SlepTapers__( N, float( NWpilot), Kp)
+        lpc = lp[:, np.newaxis]
+
+        relmse = np.zeros( ( ncomp, len( Ks))); relb2 = np.zeros_like( relmse)
+        toobig = np.zeros_like( relmse)
+        Kopt_f = np.zeros( ( ncomp, int( np.sum( sel))), dtype = int)
+        K_rec = np.zeros( ncomp, dtype = int); K_med = np.zeros( ncomp, dtype = int)
+        K_sat = np.zeros( ncomp, dtype = int)
+        for r, d in enumerate( rows):
+            Sk = np.abs( np.fft.fft( vp* d[np.newaxis, :], axis = 1))**2/ N
+            S = 0.5* ( Sk[0] + Sk[min( 1, Kp - 1)])
+            s2 = float( np.mean( Sk))
+            for it in range( 100):
+                b = S/ ( lpc* S + ( 1.0 - lpc)* s2)
+                w = b**2* lpc
+                Sn = np.sum( w* Sk, axis = 0)/ np.sum( w, axis = 0)
+                if( np.max( np.abs( Sn - S)/ np.maximum( S, tiny)) < 1e-6):
+                    S = Sn; break
+                S = Sn
+            # Pilot in ln leicht glaetten (Rauschen des Piloten nicht als Bias werten)
+            n = 3
+            l = np.log( np.maximum( S, tiny))
+            l = np.convolve( np.concatenate( ( l[-n:], l, l[:n])), np.ones( n)/ n, mode = 'same')[n:-n]
+            Sp = np.exp( l)
+            Spf = np.fft.fft( Sp)
+            B = np.array( [ np.real( np.fft.ifft( Spf* Wf))/ np.maximum( Sp, tiny) - 1.0 for Wf in WinF])   # ( Kmax, N)
+            B2 = ( B[:, sel]**2).T                                              # ( nf, Kmax)
+            M = 1.0/ Ks[np.newaxis, :] + B2
+            kf = Ks[ np.argmin( M, axis = 1)]
+            Kopt_f[r] = kf
+            relb2[r] = np.median( B2, axis = 0)
+            relmse[r] = np.median( M, axis = 0)
+            K_med[r] = Ks[ np.argmin( relmse[r])]
+            K_rec[r] = int( np.clip( np.round( np.quantile( kf, quant)), 1, Kmax))
+            toobig[r] = np.mean( kf[:, np.newaxis] < Ks[np.newaxis, :], axis = 0)
+            env = np.minimum.accumulate( relmse[r])                  # monotone Huelle
+            gain = 1.0 - env[1:]/ env[:-1]                           # Abnahme K -> K + 2
+            low = np.flatnonzero( gain < 1.0 - ( 1.0 - float( min_gain))**2)   # je Taper < min_gain
+            K_sat[r] = Ks[ low[0]] if( len( low)) else Ks[-1]
+        self.SlepTest = { 'K': Ks, 'relmse': relmse, 'relvar': np.tile( 1.0/ Ks, ( ncomp, 1)),
+                          'relbias2': relb2, 'K_med': K_med, 'Kopt_f': Kopt_f,
+                          'f': f[sel], 'K_rec': K_rec, 'K_sat': K_sat,
+                          'K_use': np.minimum( K_rec, K_sat), 'too_big': toobig}
+        if( plot):
+            fig, ax = plt.subplots( 1, 2, figsize = ( 11, 4))
+            for r in range( ncomp):
+                ax[0].semilogy( Ks, relmse[r], 'o-', label = 'Komp. {}: K_rec = {}, K_sat = {}'.format( r, K_rec[r], K_sat[r]))
+                ax[1].semilogx( f[sel], Kopt_f[r], '.', ms = 2)
+            ax[0].semilogy( Ks, 1.0/ Ks, 'k--', label = 'nur Varianz 1/K')
+            ax[0].set_xlabel( 'Anzahl Taper K'); ax[0].set_ylabel( 'rel. MSE (Median ueber f)')
+            ax[0].legend(); ax[0].grid( which = 'both')
+            ax[1].set_xlabel( 'f [Hz]'); ax[1].set_ylabel( 'bestes K je Frequenz'); ax[1].grid( which = 'both')
+            plt.tight_layout(); plt.show()
+        return int( np.max( np.minimum( K_rec, K_sat)))
+
+
     def __SlepTapers__( self, L, NW, n):
         """
         DPSS-Taper (n, L), normiert auf mittlere Leistung 1 (mean( v**2) = 1),
@@ -3477,26 +3215,28 @@ class FrqFilter:
         self.taper = np.atleast_2d( taper).T      # bisherige Form (len, 1)
 
         if( self.DynNumOfSlep):
-            if( self.debug): print( 'Testing for best amount of slepian windows...')   # Review 5: nur mit debug
-            AllNOpt = []
-            RefSpectra = fft.fftshift( fft.fft( self.augdata, axis = tax), axes = tax)
-            rows = np.atleast_2d( RefSpectra) if( RefSpectra.ndim == 1) else \
-                   ( RefSpectra.T if( tax == 0) else RefSpectra)
-            for el in rows:
-                nOpt, EstSpec = self.ThomsonMultitaperAdj( el)
-                AllNOpt.append( nOpt)
-            self.NumOfSlep = max( int( np.max( AllNOpt)), 1)
-            if( self.debug): print( 'Dynamically derived number of slepian windows: {}'.format( self.NumOfSlep))   # Review 5: nur mit debug
+            # Review 7: adaptive Gewichtung nach Thomson (1982) statt Suche nach
+            # einer globalen Taperzahl; Taperpool 2 NW - 1, Keff( f) je Bin
+            self.NumOfSlep = max( int( 2* W) - 1, 1)
         self.__SlepScale__( W = W, n = self.NumOfSlep)   # FIX (Review 4): nach Festlegung von NumOfSlep
 
         if( np.ndim( self.augdata) == 1):
-            self.fdataSlep, self.SlepRatios = self.__SlepProd__( self.NumOfSlep, self.augdata, W = W)
+            if( self.DynNumOfSlep):
+                self.fdataSlep, self.SlepKeff, self.SlepRatios = self.__SlepProdAdaptive__( self.augdata, W = W)
+            else:
+                self.fdataSlep, self.SlepRatios = self.__SlepProd__( self.NumOfSlep, self.augdata, W = W)
         else:
             rows = self.augdata.T if( tax == 0) else self.augdata
             out = np.empty( rows.shape, dtype = complex)
+            keff = np.empty( rows.shape, dtype = float)
             for k, el in enumerate( rows):
-                out[k], self.SlepRatios = self.__SlepProd__( self.NumOfSlep, el, W = W)
+                if( self.DynNumOfSlep):
+                    out[k], keff[k], self.SlepRatios = self.__SlepProdAdaptive__( el, W = W)
+                else:
+                    out[k], self.SlepRatios = self.__SlepProd__( self.NumOfSlep, el, W = W)
             self.fdataSlep = out.T if( tax == 0) else out
+            if( self.DynNumOfSlep):
+                self.SlepKeff = keff.T if( tax == 0) else keff
         assert( np.shape( self.fdataSlep) == np.shape( self.augdata))
 
         if( self.debug):
@@ -4013,7 +3753,12 @@ class FrqFilter:
         """
         self.perc = perc
         if( dof is None):
-            dof = 2.0 if( data is not None) else 2.0* max( int( getattr( self, 'NumOfSlep', 1)), 1)
+            if( data is not None):
+                dof = 2.0
+            elif( getattr( self, 'DynNumOfSlep', False) and isinstance( getattr( self, 'SlepKeff', None), np.ndarray)):
+                dof = 2.0* float( np.median( self.SlepKeff))      # V2.0.1: adaptive Gewichtung
+            else:
+                dof = 2.0* max( int( getattr( self, 'NumOfSlep', 1)), 1)
         if( data is not None):
             d = np.asarray( data)           # uebergebenes Spektrum, self.fdataSlep bleibt unveraendert
         else:
@@ -4211,10 +3956,11 @@ class FrqFilter:
     
     
     
-    def fdataMag( self):
+    def fdataMag( self, W = 5):
+        # Review 7: W (= NW, Halbbandbreite in Bins) waehlbar, z.B. W = ( K + 1)/ 2 aus SlepTaperTest
         if( self.RemoveSubHarm):
             self.data = self.__RemoveHarmonics__()
-        self.__MySlepianApproachMag__()
+        self.__MySlepianApproachMag__( W = W)
         self.__Ret2OldLen__()
         return self.faxis, self.fdataSlep
     
@@ -4263,7 +4009,18 @@ class FrqFilter:
         self.Anadata = z + avgdata
         return np.abs( z), np.angle( z)
 
-
+    ##################
+    # DSpike dient also NUR dazu, DeSpike als eigene methode aufzurufen und die 
+    # gefilterte Zeitreihe inkl. Mittelwert zurückzubekommen?
+    # Im Wesentlichen ja. DSpike ist ein dünner Wrapper um DeSpike. Inzwischen 
+    # liefert aber auch DeSpike() die bereinigte Reihe mit Mittelwert zurück, 
+    # und beide lassen self.data unverändert. Praktisch bleiben nur zwei 
+    # Unterschiede:
+    # Mit einem numerischen rplval gilt der Wert bei DSpike relativ zum Mittelwert. 
+    # rplval = 0.0 setzt Spikes dort auf den Mittelwert, 
+    # bei DeSpike dagegen wirklich auf 0.
+    # Das Ergebnis landet in self.DeSpikedData statt in self.despdata.
+    ##################
     def DSpike( self):
         """
         DeSpike der mittelwertfreien Reihe; Ergebnis mit Mittelwert, self.data
