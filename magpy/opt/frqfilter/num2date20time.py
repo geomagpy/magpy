@@ -1,708 +1,267 @@
-# -*- coding: utf-8 -*
-
+# -*- coding: utf-8 -*-
 """
-Code for transformation of datatime.datetime objects in isodate tuple format into float values
-with 0.0 : year=0, month=1, day=1, hour=0, minute=0, second=0 called 'zerotime' values
-leap seconds, days and years are taken into account
+num2date20time -- Gregorianische "zerotime"-Zeitstempel
+========================================================
+
+Wandelt Zeitpunkte (``datetime.datetime``, ``numpy.datetime64``, Listen oder
+Arrays davon) in einen Gleitkomma-Zeitstempel in **Sekunden** um, der auf dem
+(proleptischen) gregorianischen Kalender beruht, und wieder zurück.
+
+Definition der Zeitachse ("zerotime")
+-------------------------------------
+::
+
+    zerotime = (Tagesnummer) * 86400 + Stunde * 3600 + Minute * 60 + Sekunde
+
+    Tagesnummer = Anzahl der Tage aller vollen Jahre 0 .. Jahr-1
+                + Anzahl der Tage aller vollen Monate des laufenden Jahres
+                + (Tag im Monat - 1)
+
+Der Nullpunkt liegt also **exakt am Beginn des Jahres 0** (proleptisch
+gregorianisch, astronomische Jahreszählung; das Jahr 0 entspricht 1 v. Chr.
+und ist ein Schaltjahr mit 366 Tagen)::
+
+    0000-01-01 00:00:00  ->           0.0
+    0000-12-31 00:00:00  ->    31536000.0   (365 Tage)
+    0001-01-01 00:00:00  ->    31622400.0   (366 Tage)
+    1970-01-01 00:00:00  -> 62167219200.0   (719528 Tage)
+
+Das entspricht ``(date.toordinal() + 365) * 86400 + Sekunden des Tages``
+und ``numpy.datetime64(t) - numpy.datetime64('0000-01-01')``.
+
+Python-``datetime`` kennt kein Jahr 0 (``datetime.MINYEAR == 1``). Zeitpunkte
+im Jahr 0 lassen sich daher nur als ``numpy.datetime64`` übergeben, z.B.
+``date_to_zerotime(numpy.datetime64('0000-01-01'))``. Die Rückrechnung
+liefert sie mit ``zerotime_to_date(z, as_datetime64=True)``.
+
+ACHTUNG beim Vergleich mit alten, gespeicherten zerotime-Werten:
+
+* **Nullpunkt (V3.2):** Die alte Version (und V3.0/V3.1 dieses Moduls)
+  setzte ``0.0`` auf "0000-12-31" (``toordinal() * 86400``). Neue Werte sind
+  daher für **alle** Zeitpunkte um genau 365 Tage (31536000 s) größer.
+* **Schaltjahresregel:** wegen Fehler 1 unten fehlten der alten Version
+  zusätzlich die Schalttage der Jahre 400, 800, 1200, 1600 und 2000. Für
+  Zeitpunkte ab dem 1.3.2000 sind neue Werte gegenüber der alten Version
+  daher insgesamt um 370 Tage (31968000 s) größer, zwischen 1.3.1600 und
+  29.2.2000 um 369 Tage.
+
+Zeitdifferenzen innerhalb eines Datensatzes ändert der Nullpunkt nicht. Zur
+Rückrechnung immer ``zerotime_to_date`` / ``STAMPTODATE`` aus *diesem*
+Modul verwenden.
+
+Schaltregeln (gregorianischer Kalender)
+---------------------------------------
+* Jahre, die durch 4 teilbar sind, sind Schaltjahre (Februar = 29 Tage),
+* außer Jahre, die durch 100 teilbar sind (1700, 1800, 1900, 2100 ...),
+* außer Jahre, die durch 400 teilbar sind - die sind doch Schaltjahre
+  (1600, 2000, 2400 ...).
+
+Mittlere Jahreslänge: 365.2425 Tage.
+
+Was berücksichtigt wird und was nicht
+-------------------------------------
+* Schaltjahre: ja (siehe oben, inkl. 100/400-Regel).
+* Stunden, Minuten, Sekunden und Mikrosekunden: ja.
+* Zeitzonen: zeitzonenbehaftete ``datetime``-Objekte (z.B. aus
+  ``matplotlib.dates.num2date``) werden vorher nach UTC umgerechnet;
+  zeitzonenlose Objekte werden als UTC interpretiert.
+* Schaltsekunden: **nein**. Python-``datetime`` und ``numpy.datetime64``
+  kennen keine Sekunde 60; die Skala ist - wie POSIX-Zeit - eine
+  UTC-Skala ohne Schaltsekunden (jeder Tag hat genau 86400 s).
+* Auflösung: Werte liegen bei ca. 6.4e10 s; ein float64 hat dort eine
+  Auflösung von ca. 8 Mikrosekunden.
+
+Behobene Fehler der Vorgängerversion
+------------------------------------
+1. Falsche Schaltjahresregel ``(J%4==0 or J%400==0) and J%100!=0``:
+   das Jahr 2000 (und 1600, 2400) wurde als Gemeinjahr gezählt.
+2. Bei Listen wurde der Jahres-Offset nur aus dem frühesten Jahr der Liste
+   berechnet und für *alle* Elemente verwendet - über einen Jahreswechsel
+   hinweg sprang die Zeit dadurch um ein Jahr zurück.
+3. Das Ergebnis wurde sortiert (``sort(temp)``) und passte dadurch nicht
+   mehr zur Reihenfolge der Eingabe.
+4. Multiprocessing-Pool: stürzte auf Rechnern mit nur einem physischen Kern
+   ab (``Pool(processes=0)``), lieferte bei großen Datenmengen
+   ``TimeoutError`` (``res.get(timeout=2)``), brach bei Listen mit weniger
+   Elementen als CPU-Kernen ab (leere Teil-Arrays -> ``ValueError`` in
+   ``min()``) und funktionierte nur, wenn
+   das Modul exakt unter dem Namen ``num2date20time`` importiert wurde.
+   Die Berechnung ist jetzt vektorisiert (numpy) und um Größenordnungen
+   schneller als der Pool.
+5. Der Modul-Docstring versprach Schaltsekunden, die nie berechnet wurden.
+
+Öffentliche Funktionen
+----------------------
+``is_leap_year(year)``             Schaltjahr? (skalar oder Array)
+``days_in_month(year, month)``     Tage im Monat
+``date_to_zerotime(t)``            Zeitpunkt(e) -> zerotime [s]
+``zerotime_to_date(z)``            zerotime [s] -> ``datetime`` (UTC, naiv);
+                                   ``as_datetime64=True`` -> numpy.datetime64
+                                   (auch für das Jahr 0)
+``NUM2DATE20TIME(t)``              rückwärtskompatibler Name für
+                                   ``date_to_zerotime`` (liefert immer ein
+                                   ``numpy.ndarray``, wie bisher)
+``STAMPTODATE(z)``                 rückwärtskompatibler Name für
+                                   ``zerotime_to_date``
+
+Beispiel
+--------
+>>> import datetime
+>>> date_to_zerotime(datetime.datetime(2000, 3, 1)) - date_to_zerotime(datetime.datetime(2000, 2, 28))
+172800.0
+>>> zerotime_to_date(date_to_zerotime(datetime.datetime(2024, 2, 29, 23, 59, 59, 500000)))
+datetime.datetime(2024, 2, 29, 23, 59, 59, 500000)
+>>> import numpy
+>>> date_to_zerotime(numpy.datetime64('0000-01-01T00:00:00'))
+0.0
+>>> date_to_zerotime(datetime.datetime(1, 1, 1))
+31622400.0
+>>> zerotime_to_date(0.0, as_datetime64=True)
+np.datetime64('0000-01-01T00:00:00.000000')
 """
-from os import getppid#, getpid
-import sys
-from multiprocessing import Pool, freeze_support#, Queue#, Array#, Process, Lock
-#from multiprocessing import Process, Manager, freeze_support#, Array, Queue, Lock
-#from concurrent.futures import ProcessPoolExecutor as PPE
-#from concurrent.futures import ThreadPoolExecutor as TPE
-#from concurrent.futures import Executor as PE
-#from concurrent.futures import as_completed
-#import loky as lk
-#from loky import get_reusable_executor
-from psutil import cpu_count
-from psutil import Process as Prcs
-from numpy import array, shape, max, floor, array_split, sort, ndarray, mod, min, int32
-from numpy import any, ndim, datetime64
-from itertools import chain
-import datetime
-import time
-#from matplotlib.dates import num2date, date2num
-import gc # for garbage collection of unused variables
-#lk.backend(method='spawn') # loky backend forking settings - may not work
-gc.enable()
-#def worker((isodatetuple)): # for Pool.apply:async
+import datetime as _dt
 
-debug = False
-if( debug):
-    from stamptodate import STAMPTODATE
+import numpy as np
+
+__all__ = ['is_leap_year', 'days_in_month', 'date_to_zerotime',
+           'zerotime_to_date', 'NUM2DATE20TIME', 'STAMPTODATE',
+           'SECONDS_PER_DAY']
+
+SECONDS_PER_DAY = 86400
+
+# Tage vor dem 1. des Monats (Index 0 = Januar) in einem Gemeinjahr
+_DAYS_BEFORE_MONTH = np.array([0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334],
+                              dtype=np.int64)
+_DAYS_IN_MONTH = np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31], dtype=np.int64)
+
+# Tagesnummer (siehe Docstring) des 1970-01-01, Ursprung von numpy.datetime64
+_DAYNUMBER_1970 = 719528
 
 
-
-def worker(L, isodatetuple):#, lock): # for Processes and Manager().list()
-    #lock.acquire()
-    #pid = (Prcs(getpid())).pid
-    #print( '\t... with pid: {}'.format( pid))
-#def worker(q, l, isodatetuple): # for Process and acquire
-#def NUM2DATE20TIME(isodatestring):
-###############################
-# CONVERTS A num2date OUTPUT IN ISOFORMAT TO A zerotime VALUE STARTING FROM YEAR 0, DAY 0, HOUR 0, MINUTE 0 AND SECOND 0
-###############################
-    #year = int(isodatestring[0:4])
-    ###########
-    # ONLY FOR Process
-    #isodatetuple = isodatetuple.get()
-    #q =Queue()
-    #l.acquire() # for Process
-    ###########
-    #print( 'before conversion isodatetuple is:\n\t{}'.format( isodatetuple))
-    #iterableList = num2date( isodatetuple)
-    iterableList = isodatetuple
-    
-    for t in iterableList:
-        #print ('isodatetuple is: {}'.format( t))
-        ### if datetime object is of style numpy.datetime64 type ###
-        if( isinstance( t, datetime64)):
-            t = t.astype( 'O')
-        year = t.year
-        #mon = int(isodatestring[5:7])
-        mon = t.month
-        #day = int(isodatestring[8:10])
-        day = t.day
-        #hh = int(isodatestring[11:13])
-        hh = t.hour
-        #mm = int(isodatestring[14:16])
-        mm = t.minute
-        #ss = float(isodatestring[17:25])
-        ss = t.second + t.microsecond/1000000.0
-        #hhshift = int(isodatestring[27:29])
-        #mmshift = int(isodatestring[30:32])
-        # COUNTING THE DAYS SINCE BEGINNING OF YEAR
-        if( debug):
-            print( 'year {}, month {}, day {}, hh {}, mm {}, ss {}'.format( year, mon, day, hh, mm, ss))
-        pastdays = 0.0
-        for n in range(1,mon):
-            if( ( mod( n, 2) != 0) and ( n <= 7)): # JANUARY, MARCH, MAY, JULY
-                multi = 31.0
-                #checkvar = True
-            if( ( mod( n, 2) == 0) and ( n >= 8)): # AUGUST, OKTOBER, DECEMBER
-                multi = 31.0
-                #checkvar = False
-                #print( 'checkvar {}'.format( checkvar))
-            if( ( mod( n, 2) == 0) and ( n <= 7) and ( n != 2)):  # APRIL, JUNE
-                multi = 30.0
-                #checkvar = False
-            if( ( mod( n, 2) != 0) and ( n >= 8)): # SEPTEMBER, NOVEMBER
-                multi = 30.0
-                #checkvar = False
-            if( ( n == 2) and ( ( mod( year[-1], 4) == 0 or mod( year[-1], 400) == 0)) and ( mod( year[-1], 100) != 0)): # FEBRUARY IN LEAP-YEARS
-                multi = 29.0
-                #checkvar = False
-            if( ( n == 2) and not ( ( mod( year[-1], 4) == 0 or mod( year[-1], 400) == 0)) and ( mod( year[-1], 100) != 0)): # FEBRUARY IN NORMAL YEARS
-                multi = 28.0
-            pastdays = pastdays + multi
-        pastdays = pastdays - multi
-        #      printf("pastdays : ##%i##\n",pastdays);
-        #sumwinshift = float(hhshift) + float(mmshift)/60.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        sumwinshift = 0.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        #
-        timeof = (float((float(year)*float(365.2425)))+float(pastdays)+float(day))*float(86400.0)+float(hh-sumwinshift)*float(3600.0) + float(mm)*float(60.0) + float(ss) # + float(mus)/float(1000000);
-        #      zerotime = float(substr(isodatestring,length(isodatestring)-17,18));
-        L.append( float(timeof))
-    #zerotime = array( L) # in combination with Pool
-    #q.put( array( zerotime)) # for Process
-    #l.release()
-    #gc.collect() # garbage collection of unused variables
-    #print( 'zerotime is: {}'.format( zerotime))
-    #L.append( zerotime)
-    #print( 'L is: {}'.format( L))
-    """
-    localvars = list( locals())
-    for f in localvars:
-        #if( f != 'zerotime'):
-        if( f != 'L'):
-            #print( 'variable to delete is: {}'.format( f))
-            del f
-    """
-    #lock.release()
-    return# zerotime UEBERGABE DER WERTE NUR ÜBER DIE SHARED MEMORY LIST L
+def is_leap_year(year):
+    """Gregorianische Schaltjahresregel (4/100/400). Skalar oder Array."""
+    year = np.asarray(year, dtype=np.int64)
+    leap = (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
+    return bool(leap) if leap.ndim == 0 else leap
 
 
-#def poolworker((isodatetuple)): # for Pool.apply_async python2.7
-def poolworker( isodatetuple): # for Pool.apply_async python3
-    iterableList = isodatetuple
-    #print( 'iterableList', iterableList)
-    if( False):
-        for date in iterableList:
-            if( isinstance( date, datetime64)):
-                date = date.astype( 'O')
-            print( 'date', date)
-            #if( date.month != 12):
-            year = int( date.year)
-            print( year)
-            if( year != 2020):
-                print( year)
-                print( int( date.month))
-                print( int( date.day))
-                print( int( date.hour))
-                print( int( date.minute))
-                print( int( date.second))
-                print( int( date.microsecond))
-                #sys.exit()
-    #if( len( iterableList) > 1):
-    #    sys.exit()
-    #if( ( len( iterableList) > 1) & ( any( array( [ f.month for f in iterableList]) == 1 ))):
-    #if( True):
-    #    sys.exit()
-    #iterableList = datetime.datetime.combine( datetime.datetime.date( temp), datetime.datetime.time( temp))
-    #print( 'iterableList is:\n\t{}'.format( iterableList))
-    #print( 'shape of iterableList is:\n\t{}'.format( shape( iterableList)))
-    #print( 'after conversion iterableList is:\n\t{}'.format( iterableList))
-    #print( 'hour of iterableList is:\n\t{}'.format( iterableList[0].hour))
-    #isodatetuple = list( isodatetuple)
-    zerotime = []
-    array31 = array( [ 1, 3, 5, 7, 8, 10, 12])
-    array30 = array( [ 4, 6, 9, 11])
-    dayseconds = float( 86400)
-    hourSeconds = float( 3600)
-    minuteSeconds = float( 60)
-    
-    if( len( iterableList) > 1):
-        minyear = int32( 9999)
-        mintimeof = float( 999999999.0)
-    else:
-        mintimeof = float( 0.0)
-        pass
-    #print( 'type iterableList before astype O conversion:{}'.format( type( iterableList)))
-    if( any( [ isinstance( f, datetime64) for f in iterableList])):
-        iterableList = iterableList.astype( 'O')
-        #print( 'type iterableList after astype O conversion:{}'.format( type( iterableList)))
-    mindate = min( iterableList)
-    #print( 'mindate', mindate)
-    maxdate = max( iterableList)
-    #print( 'maxdate', maxdate)
-    #print( 'iterableList length check', len( iterableList))
-    #if( len( iterableList) > 1):
-    #    print( 'iterableList length longer than 1 ... stopping?!?')
-    #    sys.exit()
-    #for t in iterableList:
-    if( len( iterableList) > 1):
-        for t in [mindate, maxdate]:
-            year = t.year
-            timeof = float( 0.0)
-            for el in range( 1, year):
-                #print( 'year',  el)
-                if( ( ( mod( el, 4) == 0) or ( mod( el, 400) == 0)) and ( mod( el, 100) != 0)):
-                    timeof = timeof + float( 366.0)
-                else:
-                    timeof = timeof + float( 365.0)
-            #print( 'timeof', timeof)
-            minyear = min([ year, minyear])
-            mintimeof = min([ timeof, mintimeof])
-            #print( 'timeof', year, 'minyear', minyear)
-        #sys.exit()
-    else:
-        minyear = 1
-        #timeof = mintimeof
-        #print( 'minyear', minyear)
-    #minyear = minyear - 1
-    timeof = mintimeof
-    #print( 'minyear', minyear, 'timeof', timeof)
-    #sys.exit()
-    islist = len( iterableList) > 1 # check if iterableList is real list or just datetime.datetiem object ...used later
-    for k, t in enumerate( iterableList):
-        #print ('k: {}, isodatetuple is: {}'.format( k, t))
-        #print ('k: {}, dir( isodatetuple) is: {}'.format( k, dir( t)))
-        #print ('k: {}, type( isodatetuple) is: {}'.format( k, type( t)))
-        
-        
-        ### if datetime object is of style numpy.datetime64 type ###
-        if( isinstance( t, datetime64)):
-            t = t.astype('O')
-        
-        year = t.year
-        #mon = int(isodatestring[5:7])
-        mon = t.month
-        #if( str( mon) == '1'):
-        #    print( 'mon', mon)
-        #    sys.exit()
-        #day = int(isodatestring[8:10])
-        day = t.day
-        #pastdays = t.days
-        #print( 'pastdays', pastdays)
-        #sys.exit()
-        #hh = int(isodatestring[11:13])
-        hh = t.hour
-        #mm = int(isodatestring[14:16])
-        mm = t.minute
-        #ss = float(isodatestring[17:25])
-        ss = float( t.second) + float( t.microsecond)/ float( 1000000)
-        if( debug):
-            print( 'NUM2DATE20TIME year {}, month {}, day {}, hour {}, minute {}, second {}'.format( year, mon, day, hh, mm, ss))
-        #if( int( year) == 2021):
-        #    sys.exit()
-        #hhshift = int(isodatestring[27:29])
-        #mmshift = int(isodatestring[30:32])
-        # COUNTING THE DAYS SINCE BEGINNING OF YEAR
-        #print( 'year {}, month {}, day {}, hh {}, mm {}, ss {}'.format( year, mon, day, hh, mm, ss))
-        pastdays = float( 0.0)
-        multi = float( 0.0)
-        #for n in range( 1, mon + 1):
-        leapcond = ( ( mod( year, 4) == 0) or ( mod( year, 400) == 0)) and ( mod( year, 100) != 0)
-        for n in range(1,mon + 1):
-            #print( 'mon', n)
-            if( any( n == array31)):
-                multi = 31.0
-            elif( any( n == array30)):
-                multi = 30.0
-            elif( n == 2):
-                if( leapcond):
-                    multi = 29.0
-                    #print( 'NUM2DATE20TIME leap year')
-                else:
-                    multi = 28.0
-            else:
-                if( debug):
-                    print( 'month not correct...stopping')
-                    sys.exit()
-            if( debug):
-                print( 'NUM2DATE20TIME remaining days {} month {} multi is {}'.format( pastdays, n, multi))
-            pastdays = pastdays + float( multi)
-            #print( 'multi', multi, 'pastdays', pastdays)
-        pastdays = pastdays - float( multi)# - 1
-        #print( 'multi', multi, 'pastdays', pastdays)
-        #print( 'type( mon)', type( mon))
-        #if( mon != 12):
-        #    print( 'mon', mon)
-        #    sys.exit()
-        #      printf("pastdays : ##%i##\n",pastdays);
-        #sumwinshift = float(hhshift) + float(mmshift)/60.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        sumwinshift = float( 0.0) # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        #
-        #####
-        # OLD USED SINCE THE BEGINNING
-        #####
-        #timeof = (float((float(year)*float(365.2425)))+float( pastdays)+float( day))*float(86400.0)+float(hh-sumwinshift)*float(3600.0) + float(mm)*float(60.0) + float(ss) # + float(mus)/float(1000000);
-        #####
-        # NEW JUST TO MAKE SURE
-        #
-        #timeof = ( float( ( float( year)*float( 365.2425))) + float( pastdays - 1) + float( day))*float( 86400.0)+float( hh-sumwinshift)*float(3600.0) + float( mm)*float( 60.0) + float( ss) # + float(mus)/float(1000000);
-        #timeof = ( float( float( year)* float( 365.2425)) + float( pastdays) + float( day))* float( 86400.0)+float( hh-sumwinshift)*float(3600.0) + float( mm)*float( 60.0) + float( ss) # + float(mus)/float(1000000);
-        #if( debug):
-        #    if( k > 20947):
-        #        print( 'pastdays', pastdays, 'multi', multi)
-        #        #sys.exit()
-        
-        if( islist):
-            #timeof = float( 0.0)
-            #timeof = mintimeof
-            timeof = mintimeof
-            if( False):
-                for el in range( minyear, year):
-                    #print( 'year',  el)
-                    if( ( ( mod( el, 4) == 0) or ( mod( el, 400) == 0)) and ( mod( el, 100) != 0)):
-                        timeof = timeof + float( 366.0)
-                    else:
-                        timeof = timeof + float( 365.0)
-            #sys.exit()
-            #print( 'timeof in list before pastdays', timeof)
-            timeof = timeof + float( pastdays) + float( day)
-            timeof = timeof* dayseconds + float( hh - sumwinshift)* hourSeconds + float( mm)* minuteSeconds + float( ss)
-            #print( 'timeof in list', timeof)
-            #sys.exit()
+def days_in_month(year, month):
+    """Anzahl Tage im Monat ``month`` (1-12) des Jahres ``year``."""
+    year = np.asarray(year, dtype=np.int64)
+    month = np.asarray(month, dtype=np.int64)
+    days = _DAYS_IN_MONTH[month - 1] + ((month == 2) & is_leap_year(year))
+    return int(days) if days.ndim == 0 else days
+
+
+def _days_before_year(year):
+    """Anzahl Tage aller vollen Jahre 0 .. year-1 (gregorianisch; das
+    Jahr 0 ist ein Schaltjahr). Die Brüche zählen die Schaltjahre in
+    [0, year-1]."""
+    y = np.asarray(year, dtype=np.int64)
+    return 365 * y + (y + 3) // 4 - (y + 99) // 100 + (y + 399) // 400
+
+
+def _to_datetime64(t):
+    """Beliebige Zeitangabe(n) -> 1-D numpy.datetime64[us]-Array (UTC)."""
+    def _naive_utc(d):
+        if isinstance(d, _dt.datetime) and d.tzinfo is not None:
+            d = d.astimezone(_dt.timezone.utc).replace(tzinfo=None)
+        return d
+
+    if isinstance(t, np.ndarray) and np.issubdtype(t.dtype, np.datetime64):
+        return np.atleast_1d(t).astype('datetime64[us]').ravel()
+    items = np.atleast_1d(np.asarray(t, dtype=object)).ravel()
+    out = np.empty(items.shape, dtype='datetime64[us]')
+    for i, d in enumerate(items):
+        if isinstance(d, np.datetime64):
+            out[i] = d.astype('datetime64[us]')
+        elif isinstance(d, _dt.datetime):
+            out[i] = np.datetime64(_naive_utc(d), 'us')
+        elif isinstance(d, _dt.date):
+            out[i] = np.datetime64(_dt.datetime(d.year, d.month, d.day), 'us')
         else:
-            for el in range( 1, year):
-                #print( 'year',  el)
-                if( ( ( mod( el, 4) == 0) or ( mod( el, 400) == 0)) and ( mod( el, 100) != 0)):
-                    timeof = timeof + float( 366.0)
-                else:
-                    timeof = timeof + float( 365.0)
-            #sys.exit()
-            timeof = timeof + float( pastdays) + float( day)
-            timeof = timeof* dayseconds + float( hh - sumwinshift)* hourSeconds + float( mm)* minuteSeconds + float( ss)
-            #timeof = ( float( float( year)* float( 365.2425)) + float( pastdays) + float( day))* dayseconds + float( hh - sumwinshift)* hourSeconds + float( mm)* minuteSeconds + float( ss) # + float(mus)/float(1000000);
-        #if( k > 20945):
-        #    print( 'timeof', timeof)
-        #if( k > 20949):
-        #    sys.exit()
-        #if( k >= 20949):
-        #if( hh >= 5 and mm >=40 and debug):
-        if( debug and ( k > 10)):
-            print( 'NUM2DATE20TIME k', k)
-            #sys.exit()
-            checkdate = STAMPTODATE( timeof)
-            #print( 'NUM2DATE20TIME: checkdate {}, year {}, month {}, day {}, hour {}, minute {}, second {}'.format( checkdate, year, mon, day, hh, mm, ss))
-            #sys.exit()
-        #print( timeof, timeofalt)
-        #sys.exit()
-        #####
-        #      zerotime = float(substr(isodatestring,length(isodatestring)-17,18));
-        zerotime.append( float(timeof))
-    zerotime = array( zerotime) # in combination with Pool
-    #if( len( zerotime) > 1):
-    #    sys.exit()
-    #print( 'zerotime in subprocess is: {}'.format( zerotime))
-    #q.put( array( zerotime)) # for Process
-    #l.release()
-    #gc.collect() # garbage collection of unused variables
-    #print( 'zerotime is: {}'.format( zerotime))
-    #L.append( zerotime)
-    #print( 'L is: {}'.format( L))
-    """
-    localvars = list( locals())
-    for f in localvars:
-        #if( f != 'zerotime'):
-        if( f != 'L'):
-            #print( 'variable to delete is: {}'.format( f))
-            del f
-    """
-    #lock.release()
-    return zerotime
+            raise TypeError('Unsupported time value {!r} ({}); use datetime.datetime '
+                            'or numpy.datetime64'.format(d, type(d).__name__))
+    return out
 
 
+def date_to_zerotime(t):
+    """
+    Zeitpunkt(e) in zerotime-Sekunden umrechnen.
+
+    Parameters
+    ----------
+    t : datetime.datetime | datetime.date | numpy.datetime64 | Liste/Array davon
+
+    Returns
+    -------
+    float für einen skalaren Eingabewert, sonst ``numpy.ndarray`` (float64)
+    in derselben Reihenfolge und Form wie die Eingabe.
+    """
+    scalar = np.ndim(t) == 0 and not isinstance(t, (list, tuple))
+    shape = np.shape(t)
+    d64 = _to_datetime64(t)
+
+    # Kalenderbestandteile explizit bestimmen
+    year = d64.astype('datetime64[Y]').astype(np.int64) + 1970
+    month = d64.astype('datetime64[M]').astype(np.int64) % 12 + 1
+    day = (d64.astype('datetime64[D]') - d64.astype('datetime64[M]')).astype(np.int64) + 1
+    usec_of_day = (d64 - d64.astype('datetime64[D]')).astype(np.int64)
+
+    # Tagesnummer nach gregorianischen Schaltregeln
+    daynumber = (_days_before_year(year)
+                 + _DAYS_BEFORE_MONTH[month - 1]
+                 + ((month > 2) & is_leap_year(year))
+                 + (day - 1))
+    zerotime = daynumber.astype(np.float64) * SECONDS_PER_DAY + usec_of_day / 1e6
+
+    if scalar:
+        return float(zerotime[0])
+    return zerotime.reshape(shape) if shape else zerotime
+
+
+def zerotime_to_date(z, as_datetime64=False):
+    """
+    zerotime-Sekunden -> ``datetime.datetime`` (UTC, ohne tzinfo).
+
+    Mikrosekunden werden gerundet. Skalar -> ein ``datetime``;
+    Array/Liste -> ``numpy.ndarray`` (dtype=object) mit ``datetime``-Objekten.
+
+    ``as_datetime64=True`` liefert stattdessen ``numpy.datetime64[us]``; damit
+    sind auch Zeitpunkte im Jahr 0 (``z < 31622400``) darstellbar, die
+    Python-``datetime`` nicht kennt.
+    """
+    scalar = np.ndim(z) == 0
+    zarr = np.atleast_1d(np.asarray(z, dtype=np.float64))
+    days = np.floor(zarr / SECONDS_PER_DAY)
+    rest = zarr - days * SECONDS_PER_DAY            # exakt, keine Auslöschung
+    usec = ((days.astype(np.int64) - _DAYNUMBER_1970) * SECONDS_PER_DAY * 10**6
+            + np.round(rest * 1e6).astype(np.int64))
+    d64 = usec.astype('datetime64[us]')
+    if as_datetime64:
+        return d64[0] if scalar else d64.reshape(np.shape(z))
+    dates = d64.astype(object)
+    if not all(isinstance(d, _dt.datetime) for d in dates):
+        raise OverflowError('zerotime outside the range of datetime.datetime '
+                            '(0001-01-01 .. 9999-12-31); use as_datetime64=True')
+    if scalar:
+        return dates[0]
+    return dates.reshape(np.shape(z))
 
 
 def NUM2DATE20TIME(isodatetuple):
-    debug = False
-    if( debug):
-        print( 'NUM2DATE20TIME started...')
-    #pid = os.getpid()
-    #print( 'starting parent-process with pid: {}'.format( pid))
-#def NUM2DATE20TIME(isodatestring):
-###############################
-# CONVERTS A num2date OUTPUT IN ISOFORMAT TO A zerotime VALUE STARTING FROM YEAR 0, DAY 0, HOUR 0, MINUTE 0 AND SECOND 0
-###############################
-    #year = int(isodatestring[0:4])
-    #print( '__name_ is: {}'.format( __name__))
-    #print( 'isodatetuple is ndarray:\n\t{}'.format( isinstance( isodatetuple, ndarray)))
-    #print( 'isodatetuple is: {}'.format( isodatetuple))
-    
-    if( __name__ == "num2date20time"):
-        freeze_support()
-        #gc.enable()
-        dump = []
-        zerotime =[]
-        if( debug):
-            print( 'isodatetuple is of type:\n\t{}'.format( type( isodatetuple)))
-        if( isinstance( isodatetuple, list)):
-            
-            dump.append( isodatetuple)
-            dump = array( isodatetuple) # so that data is always an array
-        elif( isinstance( isodatetuple, datetime.datetime)):
-            
-            dump.append( isodatetuple)
-            dump = array( dump)
-        elif( isinstance( isodatetuple, datetime64)):
-            
-            dump.append( isodatetuple)
-            dump = array( dump)
-        elif( isinstance( isodatetuple, ndarray)):
-            if( debug):
-                print( 'recognized isodatetuple as ndarray')
-            dump = isodatetuple
-        else:
-            print( 'wrong input format! use datetime.datetime objects or numpy.ndarray of posix timestamps')
-            sys.exit()
-        
-        
-        agents = cpu_count(logical = False) - 1
-        taskspercpu = agents * cpu_count(logical = True)
-        dumpdim = shape( dump)
-        if( dumpdim == () ):
-            dumpdim = (1,)
-        #print( 'dump for input is: {}\n'.format( dump))
-        #time.sleep(1)
-        
-        #data = []
-        #print( 'reached up to here')
-        if( max( dumpdim) > 1) :
-            if( debug):
-                print( 'MULTIPLE VALUES...')
-            incind = int( floor( float( max( shape( dump)))/ float( agents * taskspercpu)))
-            if( debug):
-                print( 'Splitting array into\n{} long arrays\nmultiprocessing...'.format( incind))
-            """
-            for i in range( 0, incind, incind): #max( shape( dump)) - incind + 1
-                data.append( dump[0][i:i + incind:])
-                #print( 'HERE shape of data[-1] is: {}'.format( shape( data[-1])))
-            if( i + incind < max( shape( dump))):
-                data.append( dump[0][i + incind::])
-            print( '{} physicsal cpu cores will be used...'.format( agents))
-            #print( 'HERE shape of data is: {}'.format( shape( data)))
-            print( 'HERE len of data is: {}'.format( len( data)))
-            """
-            #print( '{} physicsal cpu cores will be used...'.format( agents))
-            if( not debug):
-                data = array_split( dump, agents)
-            else:
-                data = dump
-            #print( 'HERE shape of data is: {}'.format( shape( data)))
-            #sys.exit()
-        else:
-            if( debug):
-                print( 'ONLY SINGLE VALUE...')
-            agents = 1 # - 1
-            data = dump
-            #print( '{} physicsal cpu cores will be used...'.format( agents))
-            #print( 'HERE shape of data is: {}'.format( shape( data)))
-        #agents = cpu_count() - 1
-        
-        
-        TruePool = True
-        if( not TruePool): # STARTING MANAGED PROCESS ALGORYTHM
-            
-            
-            #print( 'HERE shape of dump is: {}'.format( shape( dump)))
-            pid = (Prcs(getppid())).pid
-            if( debug):
-                print( '{} physicsal cpu cores with {} tasks per cpu will be used...'.format( agents, taskspercpu))
-                print( 'Parent process with pid {} starting child-processes...'.format( pid))
-            #with PPE( max_workers = agents) as p:
-            
-            with Manager() as manager:
-                if( debug):
-                    print( 'Starting Manager Processes...')
-                #p = Pool( processes = agents, maxtasksperchild = agents*10)
-                #p = Pool( agents, maxtasksperchild = agents + 1) # WORKING GOOD WITH os.fork() problem when used on big data
-                """ 
-                maxtasksperchild: from python multiprocessing docs: 
-                New in version 2.7: maxtasksperchild is the number of tasks a worker process
-                can complete before it will exit and be replaced with a fresh worker process,
-                to enable unused resources to be freed. The default maxtasksperchild is None,
-                which means worker processes will live as long as the pool.
-                
-                Note Worker processes within a Pool typically live for the complete duration 
-                of the Pool’s work queue. A frequent pattern found in other systems (such as 
-                Apache, mod_wsgi, etc) to free resources held by workers is to allow a worker
-                within a pool to complete only a set amount of work before being exiting, 
-                being cleaned up and a new process spawned to replace the old one. The 
-                maxtasksperchild argument to the Pool exposes this ability to the end user. 
-                """
-                #q = Queue() # with Process
-                #lock = Lock() # with Process
-                #q.put( dump)
-                #print( 'q is: {}'.format( q.get()))
-                
-                L = manager.list()
-                #IL.append( dump)
-                processes = []
-                if( len( dump) > 1):
-                    #print( 'max of dumpdim is: {}'.format( max( dumpdim)))
-                    #print( 'shape of dump is:\n\t{}'.format( shape( data)))
-                    #g = Array( 'd', dump[0])
-                    #print( 'shape of shared memory array is:\n\t{}'.format( shape( g)))
-                    #lock = Lock()
-                    for d in data:
-                        IL = manager.list( array( d))
-                        #g = Array( 'd', d)
-                        #print( 'shape of part of data is: {}'.format( shape( d)))
-                        p = Process( target = worker, args = ( L, IL ))#, lock))
-                        p.start()
-                        if( debug):
-                            print( '\t... with pid: {}'.format( p.pid))
-                        processes.append( p)
-                    for p in processes:
-                        #p.close()
-                        #q.get()
-                        p.join()
-                    #zerotime = L
-                else:
-                    #print( 'max of dumpdim is: {}'.format( max( dumpdim)))
-                    #d = dump
-                    #lock = Lock()
-                    IL = manager.list( data)
-                    #print( 'd single is: {}'.format( d))
-                    p = Process( target = worker, args = ( L, IL ))#, lock ))
-                    p.start()
-                    if( debug):
-                        print( '\t... with pid: {}'.format( p.pid))
-                    processes.append( p)
-                    #p.close()
-                    p.join()
-                    if( debug):
-                        print( '\t\t {}...finished:'.format( p.pid))
-                gc.collect()
-                #print( 'L is:\n\t{}'.format( L))
-                #zerotime = array( list( chain( *L)))
-                zerotime = array( L)
-                #p.close()
-        elif( TruePool): # STARTING POOL ALGORYTHM
-            if( debug):
-                print( 'Starting Pool Processes...')
-            #q = Queue()
-            #q.put( dump)
-            #print( 'data for input is: {}'.format( data))
-            #try:
-            if( True):
-                p = Pool( processes = agents, maxtasksperchild = taskspercpu)
-                multiprocesses = []
-                temp = []
-                if( max( dumpdim) > 1):
-                    if( debug):
-                        print( '...with {} cpu and {} taskspercpu, applied on {} lists'.format( agents, taskspercpu, min( shape( data))))
-                    if( not debug):
-                        for d in data:
-                            #print( 'd in data is: {}'.format( d))
-                            multiprocesses.append( p.apply_async( poolworker, (d,)))
-                        for res in multiprocesses:
-                            res.wait()
-                            temp.extend( res.get(timeout = 2))
-                        #temp = array( list( chain(*temp)))
-                    else:
-                        print( 'Pool Processing suppressed due to debugging...')
-                        temp = array( list( poolworker( dump)))
-                        print( 'Pool Processing suppressed due to debugging...done')
-                    #print( 'temp after multiprocessing is: {}'.format( temp))
-                    #print( 'shape of temp after multiprocessing is: {}'.format( shape( temp)))
-                else:
-                    if( debug):
-                        print( '...with {} cpu and {} taskspercpu, applied on {} element'.format( agents, taskspercpu, min( dumpdim)))
-                    #print( 'data is: {}'.format( data))
-                    if( not debug):
-                        multiprocesses.append( p.apply_async( poolworker, (data,)))
-                        for res in multiprocesses:
-                            res.wait()
-                            temp.extend( res.get(timeout = 2))
-                        #temp = list( chain(*temp))
-                    else:
-                        #multiprocesses.append( p.apply_async( poolworker, (data,)))
-                        #for res in multiprocesses:
-                        #    res.wait()
-                        #    temp.append( res.get(timeout = 2))
-                        print( 'Pool Processing suppressed due to debugging...')
-                        temp = list( poolworker( data))
-                        print( 'Pool Processing suppressed due to debugging...done')
-                zerotime = array( sort( temp))
-                p.close()
-                p.join()
-            #except Exception as exc:
-            #    print( 'Pool Error with:\n\t{}'.format( exc))
-            #p.join()
-            #print( 'Pool zerotime is: \n\t{}'.format( zerotime))
-            #zerotime = p.map( worker, (dump,))[0] # WORKING GOOD with multiprocessing pool except for big data amounts. for example above 1 week
-        if( debug):
-            #print( 'shape of zerotime is: {}'.format( shape( zerotime)))
-            #print( 'isodatetuple', isodatetuple)
-            print( 'shape of isodatetuple is: {}'.format( shape( isodatetuple)))
-            print( 'shape of zerotime is: {}'.format( shape( zerotime)))
-            print( 'ndim( isodatetuple)', ndim( isodatetuple))
-            #if( ndim( isodatetuple) > 0):
-            if( False):
-                #sys.exit()
-                for k, ( el, zl) in enumerate( zip( isodatetuple, zerotime)):
-                    year = el.year
-                    mon = el.month
-                    day = el.day
-                    hh = el.hour
-                    mm = el.minute
-                    ss = float( el.second) + float( el.microsecond)/1000000.0
-                    if( k > 20948):
-                        print( 'k-more {}, year {}, mon {}, dd {}, hh {}, mm {}, ss {}, ztime {}'.format( k, year, mon, day, hh, mm, ss, zl))
-                        #sys.exit()
-                    else:
-                        print( 'k-less {}, year {}, mon {}, dd {}, hh {}, mm {}, ss {}, ztime {}'.format( k, year, mon, day, hh, mm, ss, zl))
-                    if( year > 2020):
-                        print( 'k-less {}, year {}, mon {}, dd {}, hh {}, mm {}, ss {}, ztime {}'.format( k, year, mon, day, hh, mm, ss, zl))
-                        #sys.exit()
-                print( 'complete run')
-                #sys.exit()
-        if( max( shape( zerotime)) == 1):
-            zerotime = float(zerotime[0])
-            """
-            year = isodatetuple.year
-            #mon = int(isodatestring[5:7])
-            mon = isodatetuple.month
-            #day = int(isodatestring[8:10])
-            day = isodatetuple.day
-            #hh = int(isodatestring[11:13])
-            hh = isodatetuple.hour
-            #mm = int(isodatestring[14:16])
-            mm = isodatetuple.minute
-            #ss = float(isodatestring[17:25])
-            ss = isodatetuple.second + isodatetuple.microsecond/1000000.0
-            #hhshift = int(isodatestring[27:29])
-            #mmshift = int(isodatestring[30:32])
-            OUNTING THE DAYS SINCE BEGINNING OF YEAR
-            pastdays = 0.0
-            for n in range(1,mon+1):
-            if mod(n,2) != 0 and n <= 7:
-                if n%2 != 0 and n <= 7:
-                    multi = 31.0
-                elif n%2 == 0 and n >= 8:
-                    multi = 31.0
-            elif n%2 == 0 and n <= 7 and n != 2:
-                multi = 30.0
-            elif n%2 != 0 and n >= 8:
-                multi = 30.0
-            elif n == 2 and year%4 == 0 and year%100 != 0 and year%400 == 0:
-                multi = 29.0
-            elif n == 2 and year%4 != 0:
-                multi = 28.0
-            pastdays = pastdays + multi
-        pastdays = pastdays - multi
-        #      printf("pastdays : ##%i##\n",pastdays);
-        #sumwinshift = float(hhshift) + float(mmshift)/60.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        sumwinshift = 0.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-        #
-        timeof = (float((float(year)*float(365.2425)))+float(pastdays)+float(day))*float(86400.0)+float(hh-sumwinshift)*float(3600.0) + float(mm)*float(60.0) + float(ss) # + float(mus)/float(1000000);
-        #      zerotime = float(substr(isodatestring,length(isodatestring)-17,18));
-        zerotime = float(timeof)
-        """
-        #print( 'zerotime is: {}'.format( zerotime))
-        #gc.collect()
-        localvars = list( locals())
-        for f in localvars:
-            if( f != 'zerotime'):
-                #print( 'variable to delete is: {}'.format( f))
-                del f
-        gc.collect()
-        del gc.garbage[:]
-        
-    return array( zerotime)
+    """Rückwärtskompatibel: wie ``date_to_zerotime``, liefert aber immer ein
+    ``numpy.ndarray`` (0-dimensional bei skalarer Eingabe) - wie die alte Version,
+    jedoch **unsortiert** (Reihenfolge der Eingabe bleibt erhalten)."""
+    return np.asarray(date_to_zerotime(isodatetuple), dtype=np.float64)
 
 
+def STAMPTODATE(zerotime):
+    """Rückwärtskompatibel: Umkehrung von ``NUM2DATE20TIME``."""
+    return zerotime_to_date(zerotime)
 
-"""
-OLD WORKING
 
-def NUM2DATE20TIME(isodatetuple):
-#def NUM2DATE20TIME(isodatestring):
-###############################
-# CONVERTS A num2date OUTPUT IN ISOFORMAT TO A zerotime VALUE STARTING FROM YEAR 0, DAY 0, HOUR 0, MINUTE 0 AND SECOND 0
-###############################
-  #year = int(isodatestring[0:4])
-  year = isodatetuple.year
-  #mon = int(isodatestring[5:7])
-  mon = isodatetuple.month
-  #day = int(isodatestring[8:10])
-  day = isodatetuple.day
-  #hh = int(isodatestring[11:13])
-  hh = isodatetuple.hour
-  #mm = int(isodatestring[14:16])
-  mm = isodatetuple.minute
-  #ss = float(isodatestring[17:25])
-  ss = isodatetuple.second + isodatetuple.microsecond/1000000.0
-  #hhshift = int(isodatestring[27:29])
-  #mmshift = int(isodatestring[30:32])
-	# COUNTING THE DAYS SINCE BEGINNING OF YEAR
-  pastdays = 0.0
-  for n in range(1,mon+1):
-#    if mod(n,2) != 0 and n <= 7:
-    if n%2 != 0 and n <= 7:
-      multi = 31.0
-    elif n%2 == 0 and n >= 8:
-      multi = 31.0
-    elif n%2 == 0 and n <= 7 and n != 2:
-      multi = 30.0
-    elif n%2 != 0 and n >= 8:
-      multi = 30.0
-    elif n == 2 and year%4 == 0 and year%100 != 0 and year%400 == 0:
-      multi = 29.0
-    elif n == 2 and year%4 != 0:
-      multi = 28.0
-    pastdays = pastdays + multi
-  pastdays = pastdays - multi
-	#      printf("pastdays : ##%i##\n",pastdays);
-  #sumwinshift = float(hhshift) + float(mmshift)/60.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-  sumwinshift = 0.0 # SHIFT FOR SUMMER-WINTERTIME-DEVIATIONS !!! TO BE IMPROVED !!!
-	#
-  timeof = (float((float(year)*float(365.2425)))+float(pastdays)+float(day))*float(86400.0)+float(hh-sumwinshift)*float(3600.0) + float(mm)*float(60.0) + float(ss) # + float(mus)/float(1000000);
-	#      zerotime = float(substr(isodatestring,length(isodatestring)-17,18));
-  zerotime = float(timeof)
-  return zerotime
-"""
+if __name__ == '__main__':
+    import doctest
+    doctest.testmod(verbose=False)
+    print('doctests ok')
