@@ -7068,10 +7068,16 @@ def read(path_or_url=None, starttime=None, endtime=None, dataformat=None, datech
             os.remove(fh.name)
     else:
         # some file name
-        pathname = path_or_url
+        pathname = path_or_url.strip().strip('"').strip("'")
         if debug:
-            print ("Found a file pathname:", pathname)
-        for filename in iglob(pathname):
+            print("Found a file pathname:", pathname)
+
+        # If no wildcards are present, then use the list directly instead of using iglob
+        if has_magic(pathname):
+            filelist = iglob(pathname)
+        else:
+            filelist = [pathname] if os.path.isfile(pathname) else []
+        for filename in filelist:
             getfile = True
             if datecheck:
                 theday = extract_date_from_string(filename)
@@ -7142,9 +7148,9 @@ def read(path_or_url=None, starttime=None, endtime=None, dataformat=None, datech
             # no data in it.
             # XXX: Might cause problems if the data is faulty and the user
             # set starttime/endtime. Not sure what to do in this case.
-            elif not 'starttime' in kwargs and not 'endtime' in kwargs:
+            elif not starttime and not endtime:
                 logger.error("read: Cannot open file/files: %s" % pathname)
-            elif 'starttime' in kwargs or 'endtime' in kwargs:
+            elif starttime or endtime:
                 logger.error("read: Cannot read data. Probably no data available in the time range provided!")
                 raise Exception("No data available in time range")
             else:
@@ -7902,7 +7908,195 @@ def determine_time_shift(array1, array2, col2compare='f', method='correlate', sh
 
     return shift
 
+def subtract_streams(stream_a, stream_b, keys=None, getmeans=None, maxgap=None, debug=False):
+    '''
+    DEFINITION:
+        Default function will subtract stream_b from stream_a. If timesteps are different
+        stream_b will be linearly interpolated onto stream_a timestamps. Data gaps in stream_b
+        larger than maxgap (default: 2 * sampling rate of stream_b) will not be interpolated.
 
+    PARAMETERS:
+    Variables:
+- stream_a:     (DataStream) First stream
+- stream_b:     (DataStream) Second stream, which is subtracted from a
+
+    Optional:
+- keys:         (list) key list for subtraction - default: all keys present in both streams
+- getmeans:     (bool) legacy parameter kept for backwards compatibility
+- maxgap:       (float) maximum allowed gap in seconds in stream_b for linear interpolation.
+                        Defaults to 2 * sampling rate of stream_b.
+- debug:        (bool) print debug information
+
+    RETURNS:
+- difference:   (DataStream) Stream containing (stream_a - stream_b) on stream_a timestamps.
+
+    EXAMPLE:
+        diff = subtract_streams(gsm_stream, pos_stream)
+    '''
+
+    if not keys:
+        keys = stream_a._get_key_headers(numerical=True)
+    keysb = stream_b._get_key_headers(numerical=True)
+    keys = list(set(keys) & set(keysb))
+    KEYLIST = DataStream().KEYLIST
+
+    if len(keys) == 0:
+        logger.error("subtractStreams: No common keys found - aborting")
+        return DataStream()
+
+    if len(stream_a.ndarray[0]) == 0 or len(stream_b.ndarray[0]) == 0:
+        logger.error("subtractStreams: one of the streams is empty - aborting subtraction.")
+        return stream_a
+
+    logger.info('subtractStreams: Start subtracting streams.')
+
+    # Non-destructive copy & sort ascending (required for searchsorted and interp)
+    sa = stream_a.copy().sorting()
+    sb = stream_b.copy().sorting()
+
+    # Drop empty columns or columns with empty placeholders
+    sa = sa._remove_nancolumns()
+    sb = sb._remove_nancolumns()
+
+    # Sampling rate of stream_b in seconds for gap detection
+    try:
+        samprateb = float(sb.samplingrate())
+    except Exception:
+        samprateb = 0.0
+
+    # Einheitliche Zeitbasis in Mikrosekunden (verhindert ms vs. us Diskrepanzen)
+    numtimea = sa.ndarray[0].astype('datetime64[us]').astype(np.float64)
+    numtimeb = sb.ndarray[0].astype('datetime64[us]').astype(np.float64)
+
+    # Überlappungsbereich bestimmen
+    tmin = max(np.nanmin(numtimea), np.nanmin(numtimeb))
+    tmax = min(np.nanmax(numtimea), np.nanmax(numtimeb))
+
+    if tmin > tmax:
+        logger.error("subtractStreams: stream_a and stream_b are not overlapping - returning stream_a")
+        if debug:
+            print("subtractStreams: stream_a and stream_b are not overlapping - returning stream_a")
+        return stream_a
+
+    # Auf gemeinsamen Überlappungsbereich einschränken
+    mask_a = (numtimea >= tmin) & (numtimea <= tmax)
+    mask_b = (numtimeb >= tmin) & (numtimeb <= tmax)
+
+    numtimea_overlap = numtimea[mask_a]
+    numtimeb_overlap = numtimeb[mask_b]
+
+    if len(numtimea_overlap) == 0 or len(numtimeb_overlap) == 0:
+        logger.error("subtractStreams: no overlapping data points - returning stream_a")
+        if debug:
+            print("subtractStreams: no overlapping data points - returning stream_a")
+        return stream_a
+
+    array = [[] for _ in KEYLIST]
+    nanind = []
+
+    # Prüfen, ob alle Zeitstempel von a im Überlappungsbereich exakt in b vorkommen
+    idx_in_b = np.searchsorted(numtimeb_overlap, numtimea_overlap)
+    valid_idx = idx_in_b < len(numtimeb_overlap)
+    exact_match = np.all(valid_idx) and np.array_equal(numtimeb_overlap[idx_in_b], numtimea_overlap)
+
+    if exact_match:
+        logger.info('subtractStreams: Found identical timesteps - using simple subtraction')
+        if debug:
+            print("subtractStreams: Exact timestamp match - direct subtraction")
+        for key in keys:
+            keyind = KEYLIST.index(key)
+            if len(sa.ndarray[keyind]) > 0 and len(sb.ndarray[keyind]) > 0 and key in sa.NUMKEYLIST:
+                vala = np.asarray(sa.ndarray[keyind])[mask_a].astype(float)
+                valb = np.asarray(sb.ndarray[keyind])[mask_b][idx_in_b].astype(float)
+                diff = vala - valb
+                nanind.extend(np.where(np.isnan(diff))[0])
+                array[keyind] = diff
+    else:
+        logger.info('subtractStreams: Different timesteps - linearly interpolating stream_b')
+        if debug:
+            print("subtractStreams: Different timesteps - interpolating stream_b onto stream_a")
+
+        # Maximal erlaubte Lücke in Mikrosekunden bestimmen
+        if maxgap is not None:
+            max_gap_us = float(maxgap) * 1e6
+        elif samprateb > 0:
+            max_gap_us = 2.0 * samprateb * 1e6
+        else:
+            # Fallback: Median des Zeitabstands in stream_b * 2
+            if len(numtimeb_overlap) > 1:
+                max_gap_us = 2.0 * float(np.median(np.diff(numtimeb_overlap)))
+            else:
+                max_gap_us = np.inf
+
+        for key in keys:
+            keyind = KEYLIST.index(key)
+            if len(sa.ndarray[keyind]) > 0 and len(sb.ndarray[keyind]) > 0 and key in sa.NUMKEYLIST:
+                vala = np.asarray(sa.ndarray[keyind])[mask_a].astype(float)
+                raw_b = np.asarray(sb.ndarray[keyind])[mask_b].astype(float)
+
+                # NaNs in b vor Interpolation herausfiltern, damit np.interp keine NaNs propagiert
+                valid_b = ~np.isnan(raw_b)
+                if np.sum(valid_b) < 2:
+                    continue
+
+                t_valid_b = numtimeb_overlap[valid_b]
+                v_valid_b = raw_b[valid_b]
+
+                valb_interp = np.interp(numtimea_overlap, t_valid_b, v_valid_b)
+
+                # Datenlücken in stream_b erkennen: Abstand zwischen linkem und rechtem Stützpunkt prüfen
+                if np.isfinite(max_gap_us):
+                    right_idx = np.searchsorted(t_valid_b, numtimea_overlap, side='right')
+                    # Indizes auf gültigen Bereich [1, len - 1] begrenzen
+                    right_idx_clipped = np.clip(right_idx, 1, len(t_valid_b) - 1)
+                    left_idx_clipped = right_idx_clipped - 1
+
+                    # Exakte Treffer auf den ersten/letzten Stützpunkt haben Lücke 0
+                    exact_hit = np.isin(numtimea_overlap, t_valid_b)
+                    gap_us = t_valid_b[right_idx_clipped] - t_valid_b[left_idx_clipped]
+                    gap_mask = (gap_us > max_gap_us) & (~exact_hit)
+
+                    if np.any(gap_mask):
+                        if debug:
+                            print("subtractStreams: Masking {} points in key '{}' due to data gaps in stream_b".format(
+                                np.sum(gap_mask), key))
+                        valb_interp[gap_mask] = np.nan
+
+                diff = vala - valb_interp
+                nanind.extend(np.where(np.isnan(diff))[0])
+                array[keyind] = diff
+
+    array[0] = np.asarray(sa.ndarray[0])[mask_a]
+
+    # Korrigierte NaN-Bereinigung über alle Keys hinweg
+    nanind = np.unique(np.asarray(nanind, dtype=int))
+    if len(nanind) > 0:
+        for ind, elem in enumerate(array):
+            if len(elem) > 0:
+                array[ind] = np.delete(np.asarray(elem), nanind)
+
+    for key in keys:
+        try:
+            sa.header['col-' + key] = 'delta ' + key
+        except Exception:
+            pass
+        try:
+            sa.header['unit-col-' + key] = sa.header['unit-col-' + key]
+        except Exception:
+            pass
+    try:
+        sa.header['SensorID'] = sa.header['SensorID'] + '-' + sb.header['SensorID']
+    except Exception:
+        pass
+
+    header = sa.header
+    comment = header.get("DataComments", "")
+    comment = comment + "subtracted {} from {} ".format(sb.header.get("DataID"), sa.header.get("DataID"))
+    header["DataComments"] = comment
+
+    return DataStream(header=header, ndarray=np.asarray(array, dtype=object))
+
+"""
 def subtract_streams(stream_a, stream_b, keys=None, getmeans=None, debug=False):
     '''
     DEFINITION:
@@ -8136,7 +8330,7 @@ def subtract_streams(stream_a, stream_b, keys=None, getmeans=None, debug=False):
             header["DataComments"] = comment
 
             return DataStream(header=header,ndarray=np.asarray(array,dtype=object))
-
+"""
 
 @deprecated("Replaced by subtract_streams")
 def subtractStreams(stream_a, stream_b, **kwargs):

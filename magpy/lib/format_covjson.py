@@ -17,7 +17,8 @@ import numpy as np
 from magpy.stream import DataStream, read, magpyversion, join_streams, merge_streams, subtract_streams, loggerlib
 from magpy.core.methods import test_timestring, testtime
 import dateutil.parser as dparser
-
+import math
+from io import StringIO
 
 
 """
@@ -202,38 +203,54 @@ def readCOVJSON(filename, headonly=False, **kwargs):
     return stream
 
 
+
+def _clean_json_values(values):
+    """Konvertiert NaN/Inf/NumPy-Skalare in JSON-kompatible Werte (None -> null)."""
+    cleaned = []
+    has_string = False
+    for v in values:
+        if v is None:
+            cleaned.append(None)
+        elif isinstance(v, (float, np.floating)):
+            cleaned.append(None if (math.isnan(v) or math.isinf(v)) else float(v))
+        elif isinstance(v, (bool, np.bool_)):
+            cleaned.append(bool(v))
+        elif isinstance(v, (int, np.integer)):
+            cleaned.append(int(v))
+        elif isinstance(v, str):
+            has_string = True
+            cleaned.append(None if v == "" else v)
+        else:
+            cleaned.append(v)
+    return cleaned, has_string
+
+
 def writeCOVJSON(datastream, filename, **kwargs):
     """
     Producing CoverageJSON format data.
     """
-
-    mode = kwargs.get('mode')
-    headonly = kwargs.get('headonly')
+    mode = kwargs.get("mode")
+    headonly = kwargs.get("headonly")
 
     returnstring = False
 
     if os.path.isfile(filename):
-        if mode == 'skip': # skip existing inputs
+        if mode == "skip":  # skip existing inputs
             exst = read(path_or_url=filename)
-            datastream = join_streams(exst,datastream,extend=True)
-        elif mode == 'replace': # replace existing inputs
+            datastream = join_streams(exst, datastream, extend=True)
+        elif mode == "replace":  # replace existing inputs
             exst = read(path_or_url=filename)
-            datastream = merge_streams(datastream,exst,extend=True)
-        elif mode == 'append':
+            datastream = merge_streams(datastream, exst, extend=True)
+        elif mode == "append":
             exst = read(path_or_url=filename)
-            datastream = join_streams(datastream,exst,extend=True)
-        else:
-            pass
-    elif filename.find('StringIO') > -1 and not os.path.exists(filename):
+            datastream = join_streams(datastream, exst, extend=True)
+    elif filename.find("StringIO") > -1 and not os.path.exists(filename):
         returnstring = True
-        from io import StringIO
-    else:
-        pass
 
     header = datastream.header
 
     # Convert basic datastream into a dictionary
-    # ------------------------------------------ 
+    # ------------------------------------------
     red = {}  # red = resultsdict
     dod = {}  # dod = domaindict
     pad = {}  # pad = parameterdict
@@ -242,163 +259,156 @@ def writeCOVJSON(datastream, filename, **kwargs):
 
     # domain
     # -------
-    dod['type'] = "Domain"
-    dod['domainType'] = "PointSeries"
+    dod["type"] = "Domain"
+    dod["domainType"] = "PointSeries"
     axes = {}
-    # Firstly check DataID loacations, then check obscode StationLoc
-    axes['x']  = { 'values' : header.get('DataAcquisitionLatitude') }
-    axes['y']  = { 'values' : header.get('DataAcquisitionLongitude') }
-    axes['z']  = { 'values' : header.get('DataElevation') }
-    times = [datetime.strftime(el,"%Y-%m-%dT%H:%M:%SZ") for el in datastream._get_column('time')]
+    axes["x"] = {"values": header.get("DataAcquisitionLatitude")}
+    axes["y"] = {"values": header.get("DataAcquisitionLongitude")}
+    axes["z"] = {"values": header.get("DataElevation")}
+    times = [
+        datetime.strftime(el, "%Y-%m-%dT%H:%M:%SZ")
+        for el in datastream._get_column("time")
+    ]
     if not headonly:
-        axes['t']  = { 'values' : times }
-    dod['axes'] = axes
+        axes["t"] = {"values": times}
+    dod["axes"] = axes
+
     reference = []
-    try:
-        ref1 = {}
-        ref1['coordinates'] = ["x","y"]
-        ref1['system'] = {"type" : header.get("DataLocationReference")}
-        reference.append(ref1)
-    except:
-        pass
-    try:
-        ref2 = {}
-        ref2['coordinates'] = ["z"]
-        ref2['system'] = {"type" : header.get("DataElevationRef")}
-        reference.append(ref2)
-    except:
-        pass
-    try:
-        ref3 = {}
-        ref3['coordinates'] = ["t"]
-        ref3['system'] = {"type" : "python datetime"}
-        reference.append(ref3)
-    except:
-        pass
-    dod['referencing'] = reference
+    if header.get("DataLocationReference") is not None:
+        reference.append({
+            "coordinates": ["x", "y"],
+            "system": {"type": header.get("DataLocationReference")},
+        })
+    if header.get("DataElevationRef") is not None:
+        reference.append({
+            "coordinates": ["z"],
+            "system": {"type": header.get("DataElevationRef")},
+        })
+    reference.append({
+        "coordinates": ["t"],
+        "system": {"type": "python datetime"},
+    })
+    dod["referencing"] = reference
 
     # parameters and ranges
     # -------
+    shape_len = datastream.length()[0]
     for element in datastream._get_key_headers():
-        # parameters
-        # ---
-        #print ("Element", element)
-        if not element.find('time') >= 0:  # no support for secondary times
-            component = datastream.get_key_name(element)
-            unitname = datastream.get_key_unit(element)
-            # get parametername for each element
-            #component = 'H' # based on element
-            paradict = {}
-            paradict['type'] = "Parameter"
-            oP = {}
-            oP['id'] = ''
-            oP['label'] = ''
-            oP['description'] = ''
-            paradict['observedProperty'] = oP
-            unit = {}
-            unit['label'] = unitname
-            unit['symbol'] = ''
-            paradict['unit'] = unit
-            pad[component] = paradict
-            # ranges
-            # ---
-            values = datastream._get_column(element)
-            rangedict = {}
-            rangedict['type'] = 'NdArray'
-            rangedict['dataType'] = 'float'
-            rangedict['axisNames'] = [component]
-            rangedict['shape'] = [datastream.length()[0]]
-            if not headonly:
-                rangedict['values'] = list(values)
-            rad[component] = rangedict
+        # no support for secondary times
+        if element.find("time") >= 0:
+            continue
 
-    
-    # INTERMAGNET 
+        component = datastream.get_key_name(element)
+        if not component:
+            # Verhindert Parameter-Schlüssel "null" und axisNames: [null]
+            continue
+
+        unitname = datastream.get_key_unit(element)
+
+        paradict = {
+            "type": "Parameter",
+            "observedProperty": {
+                "id": "",
+                "label": "",
+                "description": "",
+            },
+            "unit": {
+                "label": unitname,
+                "symbol": "",
+            },
+        }
+        pad[component] = paradict
+
+        raw_values = list(datastream._get_column(element))
+        cleaned_values, has_string = _clean_json_values(raw_values)
+
+        rangedict = {
+            "type": "NdArray",
+            "dataType": "string" if has_string else "float",
+            "axisNames": [component],
+            "shape": [shape_len],
+        }
+        if not headonly:
+            rangedict["values"] = cleaned_values
+        rad[component] = rangedict
+
+    # INTERMAGNET
     # -------
-    imd['id'] = header.get("StationID") # StationID ( IAGA/Code
-    imd['name'] = header.get("StationName") # Station Name
-    imd['homepage'] = "Domain"
+    imd["id"] = header.get("StationID")
+    imd["name"] = header.get("StationName")
+    imd["homepage"] = "Domain"
 
-    #Construct a DataID if not existing
-    if header.get("DataID","") == "":
-        dataid = header.get("StationID","NoCode") + "_" + header.get('DataPublicationLevel','variation') + "_0001_0001"
+    if header.get("DataID", "") == "":
+        dataid = (
+            f"{header.get('StationID', 'NoCode')}_"
+            f"{header.get('DataPublicationLevel', 'variation')}_0001_0001"
+        )
     else:
-        dataid = header.get("DataID","")
-    # subgroups of intermagnet dict
-    observatory = {}
-    IMobservatory = {}
-    observatoryphotos = {}
-    person = {}
-    location = {'ObservatoryIAGAcode' : header.get('StationIAGAcode'),
-                'LocationName' : header.get('StationName'),
-                'Latitude' : header.get('StationLatitude'),
-                'Longitude' : header.get('StationLongitude'),
-                'Elevation' : header.get('StationElevation'),
-                'CoordinateSystem' : header.get('StationLocationReference'),
-               }
-    institute = {'InstituteName' : header.get('StationInstitution'),
-                'Abbreviation' : header.get('StationName'),
-                'CountryCode' : header.get('StationCountry'),
-                'URL' : header.get('StationWebInfo'),
-                'Logo' : header.get('StationLongitude')
-               }
-    contact = {'City' : header.get('StationCity'),
-                'Country' : header.get('StationCountry'),
-                'Address' : header.get('StationStreet'),
-                'Postcode' : header.get('StationPostalCode'),
-                'Email' : header.get('StationEmail'),
-                }
-    dataset = {'id': dataid, 
-                'Type' : header.get('DataType'),
-                'PublicationState' : header.get('DataPublicationLevel'),
-                'GeomagneticElements' : header.get('DataComponents'),
-                'Terms' : header.get('DataTerms'),
-                'Sampling' : header.get('DataDigitalSampling'),
-                'Filter' : header.get('DataSamplingFilter'),
-                'DataStandardLevel' : header.get('DataSamplingLevel'),
-                'DataStandardName' : header.get('DataSamplingName'),
-                'DataStandardVersion' : header.get('DataSamplingVersion'),
-                'PublicationDate' : header.get('DataPublicationDate'),
-                'References' : header.get('DataReferences'),
-                'Notes' : header.get('DataComments'),
-                'BaselineAdoptionDescription' : header.get('DataAbsInfo'),
-                'AcquisitionOrientation' : header.get('DataSensorOrientation'),
-                'Valid from' : header.get('DataMinTime'),
-                'Valid to' : header.get('DataMaxTime')                
-                }
-    instrument = {}
-    """
-    for sensor in list of sensorIDs:
-        sensdict = {'SerialNumber' : '',
-                    'Type' : header.get('DataMinTime'),
-                    'InstrumentName' : header.get('DataMaxTime'),
-                    'Description' : header.get('DataMinTime'),
-                    'DynamicRange' : header.get('DataMaxTime')                
-                    }
-        instrument[sensor] = sensdict
-    """
-    imd['dataset'] = dataset
-    imd['location'] = location
-    imd['contact'] = contact
-    imd['institute'] = institute
+        dataid = header.get("DataID", "")
 
-    red['type'] = 'Coverage'
-    red['domain'] = dod
-    red['parameters'] = pad
-    red['ranges'] = rad
-    red['context'] = imd
+    location = {
+        "ObservatoryIAGAcode": header.get("StationIAGAcode"),
+        "LocationName": header.get("StationName"),
+        "Latitude": header.get("StationLatitude"),
+        "Longitude": header.get("StationLongitude"),
+        "Elevation": header.get("StationElevation"),
+        "CoordinateSystem": header.get("StationLocationReference"),
+    }
+    institute = {
+        "InstituteName": header.get("StationInstitution"),
+        "Abbreviation": header.get("StationName"),
+        "CountryCode": header.get("StationCountry"),
+        "URL": header.get("StationWebInfo"),
+        "Logo": header.get("StationLongitude"),
+    }
+    contact = {
+        "City": header.get("StationCity"),
+        "Country": header.get("StationCountry"),
+        "Address": header.get("StationStreet"),
+        "Postcode": header.get("StationPostalCode"),
+        "Email": header.get("StationEmail"),
+    }
+    dataset = {
+        "id": dataid,
+        "Type": header.get("DataType"),
+        "PublicationState": header.get("DataPublicationLevel"),
+        "GeomagneticElements": header.get("DataComponents"),
+        "Terms": header.get("DataTerms"),
+        "Sampling": header.get("DataDigitalSampling"),
+        "Filter": header.get("DataSamplingFilter"),
+        "DataStandardLevel": header.get("DataSamplingLevel"),
+        "DataStandardName": header.get("DataSamplingName"),
+        "DataStandardVersion": header.get("DataSamplingVersion"),
+        "PublicationDate": header.get("DataPublicationDate"),
+        "References": header.get("DataReferences"),
+        "Notes": header.get("DataComments"),
+        "BaselineAdoptionDescription": header.get("DataAbsInfo"),
+        "AcquisitionOrientation": header.get("DataSensorOrientation"),
+        "Valid from": header.get("DataMinTime"),
+        "Valid to": header.get("DataMaxTime"),
+    }
+
+    imd["dataset"] = dataset
+    imd["location"] = location
+    imd["contact"] = contact
+    imd["institute"] = institute
+
+    red["type"] = "Coverage"
+    red["domain"] = dod
+    red["parameters"] = pad
+    red["ranges"] = rad
+    red["context"] = imd
 
     # convert 2 json
     if returnstring:
         out = StringIO()
-        json.dump(red, out)
+        json.dump(red, out, allow_nan=False)
+        out.seek(0)
         return out
-    else:
-        with open(filename, 'w') as json_file:
-            json.dump(red, json_file)
-        return True
-    return False
 
+    with open(filename, "w", encoding="utf-8") as json_file:
+        json.dump(red, json_file, allow_nan=False)
+    return True
 
 if __name__ == '__main__':
 
