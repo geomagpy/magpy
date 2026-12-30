@@ -2399,7 +2399,7 @@ def absolute_analysis(absdata, variodata, scalardata, **kwargs):
                 try:
                     if azimuth:
                         for i in range(len(distruct.container)):
-                            distruct[0].expectedmire = azimuth
+                            distruct[i].expectedmire = azimuth
                     if ab.person == 'AutoDIF':
                         abstype = 'autodif'
                         if not usestep:
