@@ -87,8 +87,6 @@ orgEndInd   ... EXKLUSIV, d.h. augdata[ orgStartInd:orgEndInd] == aseries
 """
 import warnings
  
-import numpy as np
- 
 try:  # scipy >= 1.1
     from scipy.signal.windows import parzen
 except ImportError:  # sehr alte scipy-Versionen

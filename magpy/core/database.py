@@ -212,6 +212,11 @@ REMOVED:
         """
 
         self.db = mysql.connect(host=host, user=user, passwd=password, db=database)
+        # Avoid MariaDB 11.6+ Error 1020 (innodb_snapshot_isolation) caused by
+        # long-lived REPEATABLE READ snapshots from prior SELECT statements.
+        # Note: requires binlog_format = MIXED or ROW (or binlog off).
+        with self.db.cursor() as cursor:
+            cursor.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
 
         self.DATAINFOKEYLIST = DataStream().DATAINFOKEYLIST
 
@@ -2717,23 +2722,30 @@ REMOVED:
             - writeDB, stream2DB
         """
         cursor = self.db.cursor()
-
-        getminmaxtimesql = "Select MIN(time),MAX(time) FROM " + tablename
-        mesg = self._executesql(cursor, getminmaxtimesql)
-        if not mesg:
-            rows = cursor.fetchall()
-        else:
-            print (mesg)
-            return
-        updatedatainfotimesql = 'UPDATE DATAINFO SET DataMinTime = "{}", DataMaxTime = "{}", ColumnContents = "{}", ColumnUnits = "{}" WHERE DataID = "{}"'.format(testtime(rows[0][0]), testtime(rows[0][1]), colstr, unitstr, tablename)
-        mesg = self._executesql(cursor, updatedatainfotimesql)
-        if not mesg:
-            rows = cursor.fetchall()
-        else:
-            print (mesg)
-            return
-        self.db.commit()
-        cursor.close()
+        try:
+            getminmaxtimesql = "Select MIN(time),MAX(time) FROM " + tablename
+            mesg = self._executesql(cursor, getminmaxtimesql)
+            if not mesg:
+                rows = cursor.fetchall()
+            else:
+                print(mesg)
+                self.db.rollback()
+                return
+            updatedatainfotimesql = 'UPDATE DATAINFO SET DataMinTime = "{}", DataMaxTime = "{}", ColumnContents = "{}", ColumnUnits = "{}" WHERE DataID = "{}"'.format(testtime(rows[0][0]), testtime(rows[0][1]), colstr, unitstr, tablename)
+            mesg = self._executesql(cursor, updatedatainfotimesql)
+            if mesg and getattr(mesg, "args", (None,))[0] == 1020:
+                # Retry once on transient concurrent-update conflict (MariaDB 1020).
+                self.db.rollback()
+                mesg = self._executesql(cursor, updatedatainfotimesql)
+            if not mesg:
+                rows = cursor.fetchall()
+            else:
+                print(mesg)
+                self.db.rollback()
+                return
+            self.db.commit()
+        finally:
+            cursor.close()
 
 
     def update(self, tablename, keys, values, condition=None):
@@ -3105,10 +3117,13 @@ REMOVED:
         #   update DATAINFO - move to a separate method
         # ----------------------------------------------
 
+        # Commit data rows before updating DATAINFO so a metadata conflict
+        # cannot roll back or block the uploaded measurements.
+        self.db.commit()
+
         if not errorfound:
             self.set_times_in_datainfo(tablename,','.join(collst),','.join(unitlst))
 
-        self.db.commit()
         cursor.close()
 
 

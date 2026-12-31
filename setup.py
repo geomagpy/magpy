@@ -24,7 +24,7 @@ setup(
     version=__version__,
     author='R. Leonhardt, R. Bailey, M. Miklavec, J. Fee, H. Schovanec, S. Bracke',
     author_email='roman.leonhardt@geosphere.at',
-    packages=['magpy', 'magpy.opt', 'magpy.examples', 'magpy.lib', 'magpy.gui', 'magpy.doc', 'magpy.core'],
+    packages=['magpy', 'magpy.opt', 'magpy.opt.frqfilter', 'magpy.examples', 'magpy.lib', 'magpy.gui', 'magpy.doc', 'magpy.core'],
     scripts=['magpy/gui/xmagpy','magpy/gui/xmagpyw','magpy/scripts/mpconvert','magpy/scripts/addcred'],
     url='http://pypi.python.org/pypi/geomagpy/',
     license='LICENSE.txt',

@@ -1001,7 +1001,7 @@ class TestAbsolutes(unittest.TestCase):
         absst = di.abs_read(example6a)
         self.assertEqual(len(absst), 1)
 
-    def test_data_for_di(self):
+    def test_data_for_di_length(self):
         # main test in absolutes
         data = di.data_for_di(example5, starttime="2018-08-29", datatype='both')
         self.assertEqual(len(data), 86400)

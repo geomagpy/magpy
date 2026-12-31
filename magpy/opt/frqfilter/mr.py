@@ -106,7 +106,10 @@ from fnmatch import fnmatch
 
 import numpy as np
 
-from num2date20time import date_to_zerotime, zerotime_to_date
+try:
+    from .num2date20time import date_to_zerotime, zerotime_to_date
+except ImportError:
+    from num2date20time import date_to_zerotime, zerotime_to_date
 
 __all__ = ['MR', 'MRError', 'calendar_days', 'parse_text_file', 'arrays_to_stream']
 __version__ = '3.2'

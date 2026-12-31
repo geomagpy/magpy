@@ -116,8 +116,8 @@ datetime.datetime(2024, 2, 29, 23, 59, 59, 500000)
 0.0
 >>> date_to_zerotime(datetime.datetime(1, 1, 1))
 31622400.0
->>> zerotime_to_date(0.0, as_datetime64=True)
-np.datetime64('0000-01-01T00:00:00.000000')
+>>> print(zerotime_to_date(0.0, as_datetime64=True))
+0000-01-01T00:00:00.000000
 """
 import datetime as _dt
 
@@ -263,5 +263,8 @@ def STAMPTODATE(zerotime):
 
 if __name__ == '__main__':
     import doctest
-    doctest.testmod(verbose=False)
+    import sys
+    result = doctest.testmod(verbose=False)
+    if result.failed:
+        sys.exit(1)
     print('doctests ok')

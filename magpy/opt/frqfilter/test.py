@@ -8,8 +8,12 @@ Created on Wed Aug 28 12:11:37 2019
 
 import os as os
 import sys
-from mr import MR
-from frqfilter import FrqFilter
+try:
+    from .mr import MR
+    from .frqfilter import FrqFilter
+except ImportError:
+    from mr import MR
+    from frqfilter import FrqFilter
 import datetime as datet
 import matplotlib.pyplot as plt
 import numpy as np

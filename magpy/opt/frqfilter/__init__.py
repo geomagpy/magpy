@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Various Format descriptions for MagPy.
+Frequency filtering and time-series utilities for MagPy.
 
 :copyright:
     The MagPy Development Team
@@ -8,6 +8,3 @@ Various Format descriptions for MagPy.
     GNU Lesser General Public License, Version 3
     (http://www.gnu.org/copyleft/lesser.html)
 """
-
-# import order matters - NamedTemporaryFile must be one of the first!
-from magpy.stream import *
