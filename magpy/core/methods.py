@@ -581,9 +581,12 @@ def func_from_file(functionpath,debug=False):
                                 except:
                                     pass
                             elif value.startswith("now"):
-                                tst=value.split("+")
-                                if len(tst)>1 and isinstance(tst[1],int):
-                                    value = datetime.now(timezone.utc).replace(tzinfo=None)+timedelta(days=int(tst[1]))
+                                tst = value.split("+")
+                                if len(tst) > 1:
+                                    try:
+                                        value = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=int(tst[1]))
+                                    except ValueError:
+                                        value = datetime.now(timezone.utc).replace(tzinfo=None)
                                 else:
                                     value = datetime.now(timezone.utc).replace(tzinfo=None)
                         except:
