@@ -170,6 +170,102 @@ def _unpickle_method(func_name, obj, cls):
 
 copyreg.pickle(types.MethodType, _pickle_method, _unpickle_method)
 
+
+class _SteffenSpline:
+    """Monotonic cubic spline interpolator following Steffen (1990).
+
+    Pure NumPy implementation that guarantees no local extrema between knots.
+    Duplicate x values are averaged after sorting, and out-of-range inputs
+    evaluate to NaN (matching ``scipy.interpolate.interp1d(..., bounds_error=False)``).
+    Kept at module level so fitted baseline objects remain pickleable.
+    """
+
+    def __init__(self, x, y):
+        x_arr = np.asarray(x, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        if x_arr.ndim != 1 or y_arr.ndim != 1 or len(x_arr) != len(y_arr):
+            raise ValueError("x and y must be 1D arrays of equal length")
+
+        # Sort by x and average y values at duplicate x positions.
+        order = np.argsort(x_arr, kind="mergesort")
+        x_sorted = x_arr[order]
+        y_sorted = y_arr[order]
+        uniq_x, inv, counts = np.unique(x_sorted, return_inverse=True, return_counts=True)
+        if len(uniq_x) < len(x_sorted):
+            y_sum = np.zeros_like(uniq_x, dtype=np.float64)
+            np.add.at(y_sum, inv, y_sorted)
+            y_nodes = y_sum / counts
+            x_nodes = uniq_x
+        else:
+            x_nodes = x_sorted
+            y_nodes = y_sorted
+
+        n = len(x_nodes)
+        if n < 2:
+            raise ValueError("Steffen interpolation requires at least 2 distinct points")
+
+        self.x = x_nodes
+        self.y = y_nodes
+
+        h = np.diff(x_nodes)
+        s = np.diff(y_nodes) / h
+
+        if n == 2:
+            # Linear interpolation when only two distinct knots are available.
+            self.a = np.zeros(1, dtype=np.float64)
+            self.b = np.zeros(1, dtype=np.float64)
+            self.c = np.array([s[0]], dtype=np.float64)
+            self.d = np.array([y_nodes[0]], dtype=np.float64)
+            return
+
+        # Compute monotonicity-preserving derivatives at interior knots.
+        yp = np.zeros(n, dtype=np.float64)
+        p_int = (s[:-1] * h[1:] + s[1:] * h[:-1]) / (h[:-1] + h[1:])
+        yp[1:-1] = (np.sign(s[:-1]) + np.sign(s[1:])) * np.minimum(
+            np.minimum(np.abs(s[:-1]), np.abs(s[1:])), 0.5 * np.abs(p_int)
+        )
+
+        # One-sided parabolic boundary derivatives clamped to preserve monotonicity.
+        p0 = s[0] * (1.0 + h[0] / (h[0] + h[1])) - s[1] * (h[0] / (h[0] + h[1]))
+        if p0 * s[0] <= 0.0:
+            yp[0] = 0.0
+        elif abs(p0) > 2.0 * abs(s[0]):
+            yp[0] = 2.0 * s[0]
+        else:
+            yp[0] = p0
+
+        pn = s[-1] * (1.0 + h[-1] / (h[-1] + h[-2])) - s[-2] * (h[-1] / (h[-1] + h[-2]))
+        if pn * s[-1] <= 0.0:
+            yp[-1] = 0.0
+        elif abs(pn) > 2.0 * abs(s[-1]):
+            yp[-1] = 2.0 * s[-1]
+        else:
+            yp[-1] = pn
+
+        # Piecewise cubic coefficients for P_i(t) = a*t^3 + b*t^2 + c*t + d, t = x - x_i.
+        self.a = (yp[:-1] + yp[1:] - 2.0 * s) / (h * h)
+        self.b = (3.0 * s - 2.0 * yp[:-1] - yp[1:]) / h
+        self.c = yp[:-1]
+        self.d = y_nodes[:-1]
+
+    def __call__(self, x_eval):
+        x_arr = np.asarray(x_eval, dtype=np.float64)
+        is_scalar = x_arr.ndim == 0
+        x_flat = np.atleast_1d(x_arr).ravel()
+        out = np.full(x_flat.shape, np.nan, dtype=np.float64)
+
+        valid = (x_flat >= self.x[0]) & (x_flat <= self.x[-1])
+        if np.any(valid):
+            xv = x_flat[valid]
+            idx = np.searchsorted(self.x, xv, side="right") - 1
+            idx = np.clip(idx, 0, len(self.x) - 2)
+            dx = xv - self.x[idx]
+            out[valid] = ((self.a[idx] * dx + self.b[idx]) * dx + self.c[idx]) * dx + self.d[idx]
+
+        if is_scalar:
+            return float(out[0])
+        return out.reshape(x_arr.shape)
+
 # ----------------------------------------------------------------------------
 # Part 2: Define Dictionaries
 # ----------------------------------------------------------------------------
@@ -3551,7 +3647,7 @@ CALLED BY:
     Variables:
         - keys:         (list) Provide a list of keys to be fitted (e.g. ['x','y','z'].
     Kwargs:
-        - fitfunc:      (str) Options: 'poly', 'harmonic', 'least-squares', 'mean', 'spline', 'none', default='spline'
+        - fitfunc:      (str) Options: 'poly', 'harmonic', 'least-squares', 'mean', 'spline', 'steffen', 'none', default='spline'
         - timerange:    (timedelta object) Default = timedelta(hours=1)
         - fitdegree:    (float) Default=5
         - knotstep:     (float < 0.5) determines the amount of knots: amount = 1/knotstep ---> VERY smooth 0.1 | NOT VERY SMOOTH 0.001
@@ -3665,6 +3761,15 @@ CALLED BY:
                 A = np.vstack([nt, np.ones(len(nt))]).T
                 m, c, = np.linalg.lstsq(A, val,rcond=None)[0]
                 f_fit = m * x + c
+            elif fitfunc == 'steffen':
+                logger.debug('Selected Steffen monotonic cubic spline interpolation')
+                # Store the callable directly so smooth curves between sparse knots are preserved.
+                try:
+                    functionkeylist['f' + key] = _SteffenSpline(nt, val)
+                except ValueError:
+                    logger.warning('Fit: Not enough distinct data points for Steffen fit on key {}'.format(key))
+                    break
+                continue
             elif fitfunc == 'none':
                 logger.debug('Selected no fit')
                 return
@@ -8850,7 +8955,7 @@ if __name__ == '__main__':
             try:
                 ts = datetime.now(timezone.utc).replace(tzinfo=None)
                 trimstream = teststream.trim(starttime="2022-11-22T09:00:00", endtime="2022-11-22T14:00:00")
-                for fitoption in ['poly', 'harmonic', 'least-squares', 'mean', 'spline']:
+                for fitoption in ['poly', 'harmonic', 'least-squares', 'mean', 'spline', 'steffen']:
                     print(" Testing fitting with {} method".format(fitoption))
                     func = trimstream.fit(['x'], fitfunc=fitoption, fitdegree=5, knotstep=0.2)
                 te = datetime.now(timezone.utc).replace(tzinfo=None)

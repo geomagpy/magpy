@@ -979,7 +979,7 @@ class OptionsInitDialog(wx.Dialog):
         self.guidict = guidict
         self.analysisdict = analysisdict
         self.flaglabels = json.dumps(analysisdict.get('flaglabel'), indent=4)
-        self.funclist = ['spline', 'polynomial', 'harmonic', 'least-squares', 'mean']
+        self.funclist = ['spline', 'steffen', 'polynomial', 'harmonic', 'least-squares', 'mean']
         self.createControls()
         self.doLayout()
 
@@ -3259,7 +3259,7 @@ class AnalysisFitDialog(wx.Dialog):
         self.mintime = datacont.get('start')
         self.maxtime = datacont.get('end')
         self.fitfunc = self.analysisdict.get('fitfunction','spline')
-        self.funclist = ['spline','polynomial', 'linear least-squares', 'mean', 'none']
+        self.funclist = ['spline', 'steffen', 'polynomial', 'linear least-squares', 'mean', 'none']
         self.fitknots = self.analysisdict.get('fitknotstep','0.3')
         self.fitdegree = self.analysisdict.get('fitdegree','5')
 
@@ -3465,6 +3465,9 @@ class AnalysisFitDialog(wx.Dialog):
     def modifyWindows(self, select):
         if select == 'spline':
             self.knotsTextCtrl.Enable()
+            self.degreeTextCtrl.Disable()
+        elif select == 'steffen':
+            self.knotsTextCtrl.Disable()
             self.degreeTextCtrl.Disable()
         elif select == 'mean':
             self.knotsTextCtrl.Disable()

@@ -17,6 +17,7 @@ Installation instructions can be found on the main download page.
     - updated manual
     - added library for semi-colon GIC data
     - added NOAA real-time solar wind library
+    - added Steffen monotonic cubic spline interpolation ('steffen') to fit() and GUI dialogs
 
 
 ####v<2.0.3>, <2026-11-06> --

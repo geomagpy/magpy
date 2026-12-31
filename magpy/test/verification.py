@@ -305,7 +305,7 @@ class TestStream(unittest.TestCase):
         teststream = create_verificationstream()
         trimstream = teststream.trim(starttime="2022-11-22T09:00:00", endtime="2022-11-22T14:00:00")
         orgmean = trimstream.mean('x')
-        for fitoption in ['poly', 'harmonic', 'least-squares', 'mean', 'spline']:
+        for fitoption in ['poly', 'harmonic', 'least-squares', 'mean', 'spline', 'steffen']:
             print(" Testing fitting with {} method".format(fitoption))
             func = trimstream.fit(['x'], fitfunc=fitoption, fitdegree=5, knotstep=0.2)
             # mp.tsplot([trimstream], keys=[['x']], functions=[[func]])

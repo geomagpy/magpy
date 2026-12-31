@@ -1447,13 +1447,16 @@ MagPy offers the possibility to fit functions to data using a number of differen
         func = data.fit(keys=['x','y','z'], fitfunc='spline', knotstep=0.1)
         mp.tsplot([data],[['x','y','z']],functions=[[func,func,func]])
 
-Supported fitting functions *fitfunc* are polynomial 'poly', 'harmonic', 'least-squares', 'mean', 'spline'. The default 
+Supported fitting functions *fitfunc* are polynomial 'poly', 'harmonic', 'least-squares', 'mean', 'spline' and 'steffen'. The default 
 fitting method is the cubic spline function 'spline'. You need to specific the option *fitdegree* for polynomial and 
 harmonic fitting functions. *fitdegree*=1 corresponds to a linear fit. Default value is 5. For *fitfunc*='spline' you 
 need to specify an average spacing for knots. The *knotstep* parameter will define at which percental distance a knot 
 should be located. i.e. *knotstep*=0.33 would place altogether 2 knots at 33% within the timeseries. Smaller values 
 will increase the number of knots and thus the complexity of the fit. Thus, *knotstep* need to contain a positive 
-number below 0.5. 
+number below 0.5. The *fitfunc*='steffen' option provides a monotonic cubic spline interpolation (Steffen 1990) 
+implemented with NumPy that uses the data points directly as knots (ignoring *knotstep* and *fitdegree*). It prevents 
+local extrema and overshoots between knots, making it well suited for baseline fitting of absolute measurements, 
+particularly when jumps or steep changes occur between measurements. 
 
 It is possible to calculate and display many different functions for a single data set. In the next examples we will 
 have two adjacent but different fit functions for x and y and a different function covering a different timerange for z. 
