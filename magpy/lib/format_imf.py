@@ -1656,7 +1656,7 @@ def readBLV1_2(filename, headonly=False, **kwargs):
                         funclist.append(func2)
 
             elif len(starfound) > 1: # Comment section starts here
-                logger.debug("Found comment section", starfound)
+                logger.debug("Found comment section: %s", starfound)
                 if block[0].startswith('Scalar') and len(block) > 1:
                     scalarid = block[1]
                 elif block[0].startswith('Vario') and len(block) > 1:
@@ -2181,7 +2181,7 @@ def readBLV(filename, headonly=False, **kwargs):
             elif len(starfound) > 1: # Comment section starts here
                 if debug:
                     print ("Found comment section")
-                logger.debug("Found comment section", starfound)
+                logger.debug("Found comment section: %s", starfound)
                 block = line.split()
                 if block[0].startswith('Scalar') and len(block) > 1:
                     scalarid = block[1]

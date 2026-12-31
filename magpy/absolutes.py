@@ -602,7 +602,7 @@ class AbsoluteData(object):
             # If meantime is False, then the calculation will be transformed to t0
             # which is the time of the first measurement (conform with spreedsheet)
             determinationindex = 0
-        if not residualsign and not residualsign in [1,-1]:
+        if residualsign not in [1, -1]:
             residualsign = 1
 
         determinationindex = 0
@@ -922,7 +922,7 @@ class AbsoluteData(object):
             debugmode = False
         if not usestep:
             usestep = 0
-        if not residualsign and not residualsign in [1,-1]:
+        if residualsign not in [1, -1]:
             residualsign = 1
 
         determinationindex = int(linestruct.var5)
@@ -1481,7 +1481,7 @@ class AbsoluteData(object):
             incstart = 180/np.pi * np.arctan(annualmeans[2] / np.sqrt(annualmeans[0]*annualmeans[0] + annualmeans[1]*annualmeans[1]))
         else:
             incstart = 0.0
-        if not residualsign and not residualsign in [1,-1]:
+        if residualsign not in [1, -1]:
             residualsign = 1
 
         ybasis = 0.0
@@ -2399,7 +2399,7 @@ def absolute_analysis(absdata, variodata, scalardata, **kwargs):
                 try:
                     if azimuth:
                         for i in range(len(distruct.container)):
-                            distruct[0].expectedmire = azimuth
+                            distruct[i].expectedmire = azimuth
                     if ab.person == 'AutoDIF':
                         abstype = 'autodif'
                         if not usestep:

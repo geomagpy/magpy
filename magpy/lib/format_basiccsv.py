@@ -213,7 +213,7 @@ def writeCSV(datastream, filename, kind='simple',returnstring=False,mode=None, *
             datastream = join_streams(exst,datastream,extend=True)
             myFile = open(filename, 'w', newline='')
         elif mode == 'replace': # replace existing inputs
-            logger.debug("write ascii filename", filename)
+            logger.debug("write ascii filename: %s", filename)
             exst = read(path_or_url=filename)
             datastream = join_streams(datastream,exst,extend=True)
             myFile = open(filename, 'w', newline='')

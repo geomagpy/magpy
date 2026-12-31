@@ -687,11 +687,11 @@ def writeIAGA(datastream, filename, **kwargs):
             line.append(row + '\r\n')
         try:
             myFile.writelines( line )
-            pass
         finally:
-            if returnstring:
-                return myFile
-            myFile.close()
+            if not returnstring:
+                myFile.close()
+        if returnstring:
+            return myFile
     except IOError:
         return False
         pass
