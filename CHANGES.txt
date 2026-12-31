@@ -7,6 +7,7 @@ Installation instructions can be found on the main download page.
     - prevent overshooting in fitting when reading adopted baselines
     - subtract_streams fixed for non fitting time columns, gaps and general speed issues
     - correctly treat nan values when writing covjson files
+    - minor bug fixes in test suite
 
 2.0.4 general:
     - modified the credential package and addcred method:
