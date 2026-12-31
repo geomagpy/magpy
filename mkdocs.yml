@@ -8,14 +8,33 @@ theme:
 nav:
   - Overview: index.md
   - Graphical user interface: gui.md
+  - API Reference:
+      - Overview: module.md
+      - Stream: api/stream.md
+      - Absolutes: api/absolutes.md
+      - Core:
+          - Activity: api/activity.md
+          - Conversions: api/conversions.md
+          - Database: api/database.md
+          - Flagging: api/flagging.md
+          - FlagBrain: api/flagbrain.md
+          - Methods: api/methods.md
+          - Plot: api/plot.md
 
 plugins:
   - search
   - mkdocstrings:
       handlers:
         python:
-          paths: [magpy] # Pfad zu deinem Python-Package/Code-Ordner
+          paths: [.]
           options:
-            docstring_style: google # oder numpy / sphinx
+            docstring_style: google
+            force_inspection: true
             show_root_heading: true
-            show_source: true
+            show_source: false
+            members_order: alphabetical
+            filters:
+              - "!^_"
+            show_if_no_docstring: false
+            separate_signature: true
+            show_signature_annotations: true
