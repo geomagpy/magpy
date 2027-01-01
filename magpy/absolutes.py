@@ -2186,7 +2186,7 @@ def absolute_analysis(absdata, variodata, scalardata, **kwargs):
 
       Optional (seldom used):
         - abstype:      (string) default 'manual', other options: 'autodif' (is actually automatically selected)
-        - outputformat: (string) one of 'idf', 'xyz', 'hdf' (default is idf)
+        - outputformat: (string) one of 'idf', 'xyz', 'hdz' (also accepts 'hdf'; default is 'idf')
         - usestep:      (int) which step to use for analysis, usually both, in autodif raw = 2
         - annualmeans:  (list) provide annualmeans X, Y, Z as a list of these components in nT
                                i.e. [21124.45, 1723.12, 44679.97]. Providing annualmeans makes sense
@@ -2679,6 +2679,13 @@ def absolute_analysis(absdata, variodata, scalardata, **kwargs):
         else:
             array[idx] = np.asarray(el)
     resultstream.ndarray = np.asarray(array, dtype=object)
+
+    if len(resultstream) > 0:
+        outfmt = str(outputformat).lower()
+        if outfmt == 'xyz':
+            resultstream = resultstream.idf2xyz()
+        elif outfmt in ['hdz', 'hdf']:
+            resultstream = resultstream.idf2xyz().xyz2hdz()
 
     return resultstream
 
