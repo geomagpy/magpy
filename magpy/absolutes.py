@@ -2626,7 +2626,7 @@ def absolute_analysis(absdata, variodata, scalardata, **kwargs):
     resultstream.header['unit-col-z'] = 'nT'
     resultstream.header['col-f'] = 'f'
     resultstream.header['unit-col-f'] = 'nT'
-    if variometerorientation in ["XYZ", "xzy"]:
+    if variometerorientation in ["XYZ", "xyz"]:
         resultstream.header['col-dx'] = 'X-base'
         resultstream.header['unit-col-dx'] = 'nT'
         resultstream.header['col-dy'] = 'Y-base'
